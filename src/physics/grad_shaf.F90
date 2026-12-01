@@ -250,6 +250,8 @@ TYPE :: gs_factory
   CHARACTER(LEN=OFT_PATH_SLEN) :: limiter_file = 'none' !< File non-node limiter points
   TYPE(xdmf_plot_file) :: xdmf !< XDMF plotting object
   TYPE(oft_quad_type) :: split_quad !< FE rule on the sub-cells of split cells (@ref gs_split_setup)
+  REAL(r8), POINTER, DIMENSION(:,:) :: split_lat => NULL() !< Lattice points of the sub-cells, logical coordinates [3,:]
+  INTEGER(i4), POINTER, DIMENSION(:,:) :: split_tri => NULL() !< Lattice points at the vertices of each sub-cell [3,:]
   TYPE(oft_lusolver) :: lu_solver !< \f$ \frac{1}{R} \Delta^* \f$ inverse solver
   TYPE(oft_lusolver) :: lu_solver_dt !< LHS inverse solver with time dependence
   TYPE(axi_coil_set), POINTER, DIMENSION(:) :: coils_ext => NULL() !< External coil definitions
@@ -3720,15 +3722,38 @@ INTEGER(i4), INTENT(out) :: npts !< Number of points (0 if the cell has no plasm
 REAL(r8), INTENT(inout) :: pts(:,:) !< Points in logical coordinates [3,:] (size from @ref gs_cut_cell_maxpts)
 REAL(r8), INTENT(inout) :: wts(:) !< Weights, as fractions of the cell (may be negative in cells cut by a half-plane)
 LOGICAL, INTENT(out) :: whole !< Whole cell is plasma: use the cell's standard rule
-INTEGER(i4) :: i,k,nplanes
-REAL(r8) :: dv(3),hv(3,max_xpoints+1),htmp(3)
-CLASS(oft_bmesh), POINTER :: smesh
-smesh=>self%device%fe_rep%mesh
+INTEGER(i4) :: nplanes
+REAL(r8) :: dv(3),hv(3,max_xpoints+1)
+LOGICAL :: excluded
 npts=0
 whole=.FALSE.
 dv=psi_verts-self%plasma_bounds(1)
 IF(ALL(dv<=0.d0))RETURN
-!---X-point half-planes crossing the cell
+CALL gs_plasma_cell_planes(self,cell,nplanes,hv,excluded)
+IF(excluded)RETURN
+IF(ALL(dv>0.d0).AND.(nplanes==0))THEN
+  whole=.TRUE.
+  RETURN
+END IF
+CALL gs_cut_cell_rule(self%device%fe_rep%quad%np,self%device%fe_rep%quad%pts,self%device%fe_rep%quad%wts, &
+  dv,nplanes,hv,npts,pts,wts)
+END SUBROUTINE gs_plasma_cell_rule
+!------------------------------------------------------------------------------
+!> X-point half-planes of @ref gs_test_bounds that cross a plasma-region cell, as values of their linear functions
+!! at the cell's vertices (positive on the plasma side), including the second cut at the active X-point when it is
+!! set (same condition as in @ref gs_test_bounds)
+!------------------------------------------------------------------------------
+SUBROUTINE gs_plasma_cell_planes(self,cell,nplanes,hv,excluded)
+CLASS(gs_equil), INTENT(in) :: self !< G-S object
+INTEGER(i4), INTENT(in) :: cell !< Cell index (plasma region)
+INTEGER(i4), INTENT(out) :: nplanes !< Number of half-planes crossing the cell
+REAL(r8), INTENT(inout) :: hv(:,:) !< Values at the cell's vertices [3,max_xpoints+1]
+LOGICAL, INTENT(out) :: excluded !< Cell wholly on the excluded side of a half-plane (`nplanes` then undefined)
+INTEGER(i4) :: i,k
+REAL(r8) :: htmp(3)
+CLASS(oft_bmesh), POINTER :: smesh
+smesh=>self%device%fe_rep%mesh
+excluded=.TRUE.
 nplanes=0
 DO i=1,self%nx_points
   DO k=1,3
@@ -3739,7 +3764,7 @@ DO i=1,self%nx_points
   nplanes=nplanes+1
   hv(:,nplanes)=htmp
 END DO
-!---Second cut at the active X-point (same condition as in gs_test_bounds)
+!---Second cut at the active X-point
 IF((self%nx_points>0).AND.ANY(self%x_cut/=0.d0))THEN
   DO k=1,3
     htmp(k)=DOT_PRODUCT(smesh%r(1:2,smesh%lc(k,cell))-self%x_points(:,self%nx_points),self%x_cut)
@@ -3750,13 +3775,72 @@ IF((self%nx_points>0).AND.ANY(self%x_cut/=0.d0))THEN
     hv(:,nplanes)=htmp
   END IF
 END IF
-IF(ALL(dv>0.d0).AND.(nplanes==0))THEN
-  whole=.TRUE.
-  RETURN
-END IF
-CALL gs_cut_cell_rule(self%device%fe_rep%quad%np,self%device%fe_rep%quad%pts,self%device%fe_rep%quad%wts, &
-  dv,nplanes,hv,npts,pts,wts)
-END SUBROUTINE gs_plasma_cell_rule
+excluded=.FALSE.
+END SUBROUTINE gs_plasma_cell_planes
+!------------------------------------------------------------------------------
+!> Quadrature rule for the plasma part of a split cell (cut cells with `split_nlev` > 0)
+!!
+!! The cut-cell rule of @ref gs_plasma_cell_rule applied on each sub-triangle of the split rule
+!! (@ref gs_split_setup): the plasma part of a sub-triangle is where the linear interpolant of
+!! \f$ \psi - \psi_{LCFS} \f$ on its vertices is positive (\f$ \psi \f$ from the FE interpolant at the
+!! sub-triangle vertices), restricted to the plasma side of the X-point half-planes crossing the cell. Sub-triangles
+!! wholly inside get the split rule's points (equal to the cut-cell rule there), so the rule is continuous in the
+!! nodal \f$ \psi \f$, \f$ \psi_{LCFS} \f$ and the X-point locations while the set of split cells is fixed,
+!! and the boundary error is that of a linear boundary on the sub-triangles.
+!------------------------------------------------------------------------------
+SUBROUTINE gs_plasma_split_cut_rule(self,cell,psi_vals,npts,pts,wts)
+CLASS(gs_equil), INTENT(inout) :: self !< G-S object
+INTEGER(i4), INTENT(in) :: cell !< Cell index (plasma region)
+REAL(r8), INTENT(in) :: psi_vals(:) !< \f$ \psi \f$ at all nodes
+INTEGER(i4), INTENT(out) :: npts !< Number of points (0 if the cell has no plasma)
+REAL(r8), INTENT(inout) :: pts(:,:) !< Points in logical coordinates [3,:] (size from @ref gs_plasma_rule_setup)
+REAL(r8), INTENT(inout) :: wts(:) !< Weights, as fractions of the cell
+INTEGER(i4) :: i,k,l,s,n,nplanes,nqc,nsub,jd(self%device%fe_rep%nce)
+REAL(r8) :: basis,dvs(3),fv(3,3),hv(3,max_xpoints+1),hvs(3,max_xpoints+1)
+REAL(r8) :: lat_vals(SIZE(self%device%split_lat,2))
+LOGICAL :: excluded
+TYPE(gs_factory), POINTER :: device
+device=>self%device
+npts=0
+CALL gs_plasma_cell_planes(self,cell,nplanes,hv,excluded)
+IF(excluded)RETURN
+!---psi - psi_LCFS at the lattice points of the split rule
+CALL device%fe_rep%ncdofs(cell,jd)
+DO k=1,SIZE(device%split_lat,2)
+  lat_vals(k)=0.d0
+  DO l=1,device%fe_rep%nce
+    CALL oft_blag_eval(device%fe_rep,cell,l,device%split_lat(:,k),basis)
+    lat_vals(k)=lat_vals(k)+psi_vals(jd(l))*basis
+  END DO
+  lat_vals(k)=lat_vals(k)-self%plasma_bounds(1)
+END DO
+!---Cut-cell rule on each sub-triangle, mapped to the cell
+nqc=device%fe_rep%quad%np
+nsub=SIZE(device%split_tri,2)
+DO s=1,nsub
+  DO k=1,3
+    fv(:,k)=device%split_lat(:,device%split_tri(k,s))
+    dvs(k)=lat_vals(device%split_tri(k,s))
+    DO i=1,nplanes
+      hvs(k,i)=DOT_PRODUCT(fv(:,k),hv(:,i))
+    END DO
+  END DO
+  IF(ALL(dvs<=0.d0))CYCLE
+  IF(ALL(dvs>0.d0).AND.ALL(hvs(:,1:nplanes)>0.d0))THEN ! Wholly inside: the split rule on this sub-triangle
+    pts(1:3,npts+1:npts+nqc)=device%split_quad%pts(1:3,(s-1)*nqc+1:s*nqc)
+    wts(npts+1:npts+nqc)=device%split_quad%wts((s-1)*nqc+1:s*nqc)
+    npts=npts+nqc
+  ELSE
+    CALL gs_cut_cell_rule(nqc,device%fe_rep%quad%pts,device%fe_rep%quad%wts,dvs,nplanes,hvs, &
+      n,pts(:,npts+1:),wts(npts+1:))
+    DO k=npts+1,npts+n
+      pts(1:3,k)=MATMUL(fv,pts(1:3,k))
+      wts(k)=wts(k)/REAL(nsub,r8)
+    END DO
+    npts=npts+n
+  END IF
+END DO
+END SUBROUTINE gs_plasma_split_cut_rule
 !------------------------------------------------------------------------------
 !> Rule for the plasma integrals at the LCFS in effect (setting `lcfs_rule`) and what it needs
 !!
@@ -3768,8 +3852,9 @@ END SUBROUTINE gs_plasma_cell_rule
 !! The point test is used while the LCFS is not set. Every plasma integral takes its rule from here and its points
 !! from @ref gs_plasma_cell_quad, so a further rule is one more case in these two routines.
 !!
-!! With `split_nlev` > 0 (@ref gs_split_setup) the point test uses the split rule in the cells the plasma boundary
-!! may cross (@ref gs_split_cell_select).
+!! With `split_nlev` > 0 (@ref gs_split_setup) both rules split the cells the plasma boundary may cross
+!! (@ref gs_split_cell_select): the point test uses the split rule there, cut cells apply the cut-cell rule on each
+!! sub-triangle (@ref gs_plasma_split_cut_rule).
 !------------------------------------------------------------------------------
 SUBROUTINE gs_plasma_rule_setup(self,rule,maxpts,clipped)
 CLASS(gs_equil), INTENT(in) :: self !< G-S object
@@ -3783,9 +3868,8 @@ clipped=.FALSE.
 SELECT CASE(rule)
 CASE(gs_lcfs_point_test)
 CASE(gs_lcfs_cut_cells)
-  IF(self%device%split_quad%np>0)CALL oft_abort('Cut cells ("lcfs_rule" = 1) and "split_nlev" > 0 not supported together', &
-    'gs_plasma_rule_setup',__FILE__)
   maxpts=gs_cut_cell_maxpts(self%device%fe_rep%quad%np,self%nx_points+1)
+  IF(self%device%split_quad%np>0)maxpts=maxpts*SIZE(self%device%split_tri,2) ! Cut-cell rule on each sub-triangle
   clipped=.TRUE.
 CASE DEFAULT
   CALL oft_abort('Invalid value of "lcfs_rule"','gs_plasma_rule_setup',__FILE__)
@@ -3796,7 +3880,8 @@ END SUBROUTINE gs_plasma_rule_setup
 !! @ref gs_plasma_rule_setup)
 !!
 !! With the point test these are the cell's standard rule, or the split rule where @ref gs_split_cell_select selects
-!! it; with cut cells they are those of @ref gs_plasma_cell_rule (the standard rule for cells wholly inside).
+!! it; with cut cells they are those of @ref gs_plasma_cell_rule (the standard rule for cells wholly inside), or of
+!! @ref gs_plasma_split_cut_rule where the cell is split.
 !------------------------------------------------------------------------------
 SUBROUTINE gs_plasma_cell_quad(self,cell,rule,psi_vals,cut_pts,cut_wts,nq,qpts,qwts)
 CLASS(gs_equil), INTENT(inout) :: self !< G-S object
@@ -3813,19 +3898,26 @@ LOGICAL :: whole
 nq=self%device%fe_rep%quad%np
 qpts=>self%device%fe_rep%quad%pts
 qwts=>self%device%fe_rep%quad%wts
+sel=0
+IF(self%device%split_quad%np>0)sel=gs_split_cell_select(self,cell,psi_vals)
+IF(sel<0)THEN ! No plasma in this cell
+  nq=0
+  RETURN
+END IF
 SELECT CASE(rule)
 CASE(gs_lcfs_point_test)
-  IF(self%device%split_quad%np>0)THEN
-    sel=gs_split_cell_select(self,cell,psi_vals)
-    IF(sel<0)THEN
-      nq=0
-    ELSE IF(sel>0)THEN
-      nq=self%device%split_quad%np
-      qpts=>self%device%split_quad%pts
-      qwts=>self%device%split_quad%wts
-    END IF
+  IF(sel>0)THEN
+    nq=self%device%split_quad%np
+    qpts=>self%device%split_quad%pts
+    qwts=>self%device%split_quad%wts
   END IF
 CASE(gs_lcfs_cut_cells)
+  IF(sel>0)THEN
+    CALL gs_plasma_split_cut_rule(self,cell,psi_vals,nq,cut_pts,cut_wts)
+    qpts=>cut_pts
+    qwts=>cut_wts
+    RETURN
+  END IF
   CALL gs_plasma_cell_rule(self,cell,psi_vals(self%device%fe_rep%mesh%lc(:,cell)),nq,cut_pts,cut_wts,whole)
   IF(whole)THEN
     nq=self%device%fe_rep%quad%np
@@ -4723,9 +4815,10 @@ end function gs_test_bounds
 SUBROUTINE gs_split_setup(self)
 CLASS(gs_factory), INTENT(inout) :: self !< G-S object
 INTEGER(i4), PARAMETER :: nsamp = 60 !< Lattice divisions for sampling the Lebesgue function
-INTEGER(i4) :: ns,ia,ib,k,j
+INTEGER(i4) :: ns,ia,ib,k,j,s
 REAL(r8) :: f(3),val,lsum,lam
 CALL self%split_quad%delete()
+IF(ASSOCIATED(self%split_lat))DEALLOCATE(self%split_lat,self%split_tri)
 IF(self%split_nlev<1)RETURN
 !---Lebesgue constant
 lam=1.d0
@@ -4748,7 +4841,14 @@ self%split_quad%order=self%fe_rep%quad%order
 self%split_quad%np=self%fe_rep%quad%np*ns**2
 ALLOCATE(self%split_quad%pts(SIZE(self%fe_rep%quad%pts,1),self%split_quad%np))
 ALLOCATE(self%split_quad%wts(self%split_quad%np))
+ALLOCATE(self%split_lat(3,(ns+1)*(ns+2)/2),self%split_tri(3,ns**2))
+DO ia=0,ns
+  DO ib=0,ns-ia
+    self%split_lat(:,lat_index([ia,ib]))=REAL([ia,ib,ns-ia-ib],r8)/ns
+  END DO
+END DO
 k=0
+s=0
 DO ia=0,ns-1
   DO ib=0,ns-1-ia
     CALL add_tri([ia,ib],[ia+1,ib],[ia,ib+1])
@@ -4769,7 +4869,15 @@ DO m=1,self%fe_rep%quad%np
   self%split_quad%pts(:,k)=MATMUL(fv,self%fe_rep%quad%pts(1:3,m))
   self%split_quad%wts(k)=self%fe_rep%quad%wts(m)/REAL(ns**2,r8)
 END DO
+s=s+1
+self%split_tri(:,s)=[lat_index(v1),lat_index(v2),lat_index(v3)]
 END SUBROUTINE add_tri
+!> Index of the lattice point (ia,ib) in `split_lat`
+PURE FUNCTION lat_index(v) RESULT(ind)
+INTEGER(i4), INTENT(in) :: v(2)
+INTEGER(i4) :: ind
+ind=v(1)*(ns+1)-(v(1)*(v(1)-1))/2+v(2)+1
+END FUNCTION lat_index
 END SUBROUTINE gs_split_setup
 !------------------------------------------------------------------------------
 !> Rule for `cell` when the split rule is set up (@ref gs_split_setup); used by @ref gs_plasma_cell_quad
@@ -6622,6 +6730,7 @@ class(gs_factory), intent(inout) :: self !< G-S object
 integer(i4) :: i,j
 IF(oft_debug_print(2))WRITE(*,*)"Destroying Grad-Shafranov factory object"
 CALL self%split_quad%delete()
+IF(ASSOCIATED(self%split_lat))DEALLOCATE(self%split_lat,self%split_tri)
 IF(ASSOCIATED(self%gs_zerob_bc))THEN
   CALL self%gs_zerob_bc%delete()
   DEALLOCATE(self%gs_zerob_bc)

@@ -22,7 +22,7 @@ USE oft_blag_operators, only: oft_lag_brinterp, oft_lag_bginterp
 use oft_gs, only: gs_equil, flux_func, gs_psi2r, oft_indent, &
   oft_increase_indent, oft_decrease_indent, gsinv_interp, gs_prof_interp, &
   gs_get_qprof, gs_ani_press, gs_epsilon, qprof_backend, gs_fpol, gs_trace_tol, gs_plasma_cell_quad, &
-  gs_plasma_rule_setup
+  gs_plasma_rule_setup, gs_plasma_loop_schedule
 use oft_gs_contour, only: gs_fsa_contour
 use tracing_2d, only: set_tracer, active_tracer, tracinginv_fs
 use oft_gs_profiles, only: spline_flux_func, linterp_flux_func, linterp_copy, &
@@ -609,12 +609,14 @@ REAL(r8), INTENT(in) :: field_tmp(:) !< Flux function on @p psi_tmp
 INTEGER(i4), INTENT(in) :: nvals !< Number of nodes
 REAL(r8), INTENT(out) :: result !< Integral over the plasma cross-section
 INTEGER(i4), OPTIONAL, INTENT(in) :: extrap !< Beyond the last node: 0 skip (default), 1 hold its value (see linterp)
-INTEGER(i4) :: i,m,extrap_loc,nq,ncut_max,rule
+INTEGER(i4) :: i,m,extrap_loc,nq,ncut_max,rule,sched_chunk
+INTEGER(omp_sched_kind) :: sched_kind
 REAL(r8) :: area,psitmp(1),sgop(3,3)
+REAL(r8), ALLOCATABLE :: cell_int(:)
 REAL(r8), ALLOCATABLE, TARGET :: cut_pts(:,:),cut_wts(:)
 REAL(r8), POINTER, DIMENSION(:,:) :: qpts
 REAL(r8), POINTER, DIMENSION(:) :: qwts
-LOGICAL :: clipped
+LOGICAL :: clipped,ordered
 TYPE(gs_prof_interp) :: prof_interp_obj
 ! DEBUG_STACK_PUSH
 !---Setup
@@ -624,11 +626,17 @@ result=0.d0
 prof_interp_obj%mode=4
 CALL prof_interp_obj%setup(self)
 CALL gs_plasma_rule_setup(self,rule,ncut_max,clipped)
+CALL gs_plasma_loop_schedule(self%device,ordered,sched_kind,sched_chunk)
+IF(ordered)THEN
+  ALLOCATE(cell_int(self%device%mesh%nc))
+  cell_int=0.d0
+END IF
 !$omp parallel private(m,psitmp,sgop,area,cut_pts,cut_wts,qpts,qwts,nq) reduction(+:result)
 ALLOCATE(cut_pts(3,ncut_max),cut_wts(ncut_max)) ! Empty without cut cells
-!$omp do
+!$omp do schedule(runtime)
 do i=1,self%device%mesh%nc
   IF(self%device%mesh%reg(i)/=1)CYCLE
+  IF(ordered)result=0.d0 ! Sum of this cell alone
   CALL gs_plasma_cell_quad(self,i,rule,prof_interp_obj%psi_eval%vals,cut_pts,cut_wts,nq,qpts,qwts)
   !---Loop over quadrature points
   do m=1,nq
@@ -643,10 +651,16 @@ do i=1,self%device%mesh%nc
     psitmp(1)=linterp(psi_tmp,field_tmp,nvals,psitmp(1),extrap_loc)
     IF(psitmp(1)>-1.d98)result = result + psitmp(1)*area*qwts(m)
   end do
+  IF(ordered)cell_int(i)=result
 end do
 DEALLOCATE(cut_pts,cut_wts)
 !$omp end parallel
-!---Global reduction and cleanup
+CALL omp_set_schedule(sched_kind,sched_chunk)
+!---Global reduction (in cell order with split cells, reproducible with the dynamic schedule) and cleanup
+IF(ordered)THEN
+  result=SUM(cell_int)
+  DEALLOCATE(cell_int)
+END IF
 result=oft_mpi_sum(result)
 CALL prof_interp_obj%delete()
 ! DEBUG_STACK_POP

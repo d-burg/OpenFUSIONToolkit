@@ -201,6 +201,8 @@ TYPE :: gs_factory
   INTEGER(i4) :: bc_nrhs = 0 !< Number of terms in free-boundary BC
   INTEGER(i4) :: nlim_con = 0 !< Number of node points in limiter contour list
   INTEGER(i4) :: lim_nloops = 0 !< Number of limiter loops
+  INTEGER(i4) :: split_nlev = 0 !< Plasma integrals split cells the plasma boundary may cross into 4**split_nlev sub-cells (0: whole cells)
+  REAL(r8) :: split_pad = 0.d0 !< Bound on the FE interpolant beyond its nodal range, per unit range (@ref gs_split_setup)
   REAL(r8) :: rmin = 0.d0 !< Minimum radial coordinate in model
   REAL(r8) :: rmax = 0.d0 !< Maximum radial coordinate in model
   REAL(r8) :: urf = .2d0 !< Under-relaxation factor for Picard iteration
@@ -247,6 +249,7 @@ TYPE :: gs_factory
   CHARACTER(LEN=OFT_PATH_SLEN) :: coil_file = 'none' !< File containing coil definitions
   CHARACTER(LEN=OFT_PATH_SLEN) :: limiter_file = 'none' !< File non-node limiter points
   TYPE(xdmf_plot_file) :: xdmf !< XDMF plotting object
+  TYPE(oft_quad_type) :: split_quad !< FE rule on the sub-cells of split cells (@ref gs_split_setup)
   TYPE(oft_lusolver) :: lu_solver !< \f$ \frac{1}{R} \Delta^* \f$ inverse solver
   TYPE(oft_lusolver) :: lu_solver_dt !< LHS inverse solver with time dependence
   TYPE(axi_coil_set), POINTER, DIMENSION(:) :: coils_ext => NULL() !< External coil definitions
@@ -330,6 +333,7 @@ TYPE :: gs_equil
   REAL(r8) :: vcontrol_val = 0.d0 !< Amplitude of virtual VSC "current"
   REAL(r8), POINTER, DIMENSION(:) :: coil_reg_targets => NULL() !< Targets for coil regularization terms
   REAL(r8), POINTER, DIMENSION(:) :: coil_currs => NULL() !< Coil currents
+  LOGICAL, POINTER, DIMENSION(:) :: split_cells => NULL() !< Cells given the split rule in the current solve (see @ref gs_split_cell_select)
   REAL(r8), POINTER, DIMENSION(:,:) :: isoflux_targets => NULL() !< Isoflux target locations
   REAL(r8), POINTER, DIMENSION(:,:) :: saddle_targets => NULL() !< Saddle target locations
   REAL(r8), POINTER, DIMENSION(:,:) :: flux_targets => NULL() !< Flux target locations and values
@@ -1043,6 +1047,7 @@ IF(self%ncoils>0)THEN
   CALL create_vector(self%aug_vec,stitch_tmp,map_tmp)
   DEALLOCATE(stitch_tmp,map_tmp)
 END IF
+CALL gs_split_setup(self)
 contains
 !
 subroutine get_limiter()
@@ -1111,6 +1116,8 @@ type(gs_factory), target, intent(in) :: device !< G-S factory/device object
 self%device=>device
 ALLOCATE(self%coil_currs(device%ncoils))
 self%coil_currs=0.d0
+ALLOCATE(self%split_cells(device%fe_rep%mesh%nc))
+self%split_cells=.FALSE.
 CALL device%fe_rep%vec_create(self%psi)
 ! CALL device%fe_rep%vec_create(self%chi)
 end subroutine create_eq_from_factory
@@ -1122,6 +1129,7 @@ class(gs_equil), intent(inout) :: self !< G-S equilibrium object
 class(gs_equil), intent(in) :: source !< Source G-S equilibrium object
 self%device=>source%device
 ALLOCATE(self%coil_currs,SOURCE=source%coil_currs)
+ALLOCATE(self%split_cells,SOURCE=source%split_cells)
 !
 self%isoflux_ntargets=source%isoflux_ntargets
 IF(self%isoflux_ntargets>0)ALLOCATE(self%isoflux_targets,SOURCE=source%isoflux_targets)
@@ -2294,6 +2302,7 @@ tmap_fails=0
 self%nl_its=0
 equil%skip_targets=.FALSE.
 equil%prof_failed=.FALSE.
+equil%split_cells=.FALSE.
 IF(TRIM(self%lu_solver%package)=='none')THEN
   CALL oft_abort("LU solver required for GS solve","gs_solve",__FILE__)
 ELSE
@@ -3519,13 +3528,14 @@ CLASS(oft_vector), intent(inout) :: b3 !< P' component of source (without `p_sca
 REAL(8), INTENT(out) :: itor_ffp,itor_press,estore,dflux_ffp
 real(r8), pointer, dimension(:) :: atmp,btmp,b2tmp,b3tmp
 real(8) :: psitmp,gpsitmp(3),goptmp(3,3),det,pt(3),v,ffp(3),t1,gop(3),bcross_kappa(1),pani(2),fpsi(2),ppsi(2)
-real(8), allocatable :: rhs_loc(:,:),cond_fac(:),rop(:),vcache(:)
+real(8), allocatable :: rhs_loc(:,:),cond_fac(:),rop(:),vcache(:),rhs_cell(:,:,:),sum_cell(:,:)
 real(8), allocatable, target :: cut_pts(:,:),cut_wts(:)
 real(8), pointer, dimension(:,:) :: qpts
 real(8), pointer, dimension(:) :: qwts
-integer(4) :: j,m,l,nq,ncut_max,rule
+integer(4) :: j,m,l,nq,ncut_max,rule,sched_chunk
 integer(4), allocatable :: j_lag(:)
-logical :: curved,clipped,in_plasma
+integer(omp_sched_kind) :: sched_kind
+logical :: curved,clipped,in_plasma,ordered
 type(oft_lag_brinterp) :: bcross_kappa_fun
 type(gs_factory), pointer :: device
 t1=omp_get_wtime()
@@ -3554,6 +3564,13 @@ estore=0.d0
 dflux_ffp=0.d0
 !---Rule for the plasma integrals at the LCFS (see gs_plasma_rule_setup)
 CALL gs_plasma_rule_setup(self,rule,ncut_max,clipped)
+!---Loop schedule and order of the sums (see gs_plasma_loop_schedule)
+CALL gs_plasma_loop_schedule(self%device,ordered,sched_kind,sched_chunk)
+IF(ordered)THEN
+  allocate(rhs_cell(device%fe_rep%nce,3,device%fe_rep%mesh%nc),sum_cell(4,device%fe_rep%mesh%nc))
+  rhs_cell=0.d0
+  sum_cell=0.d0
+END IF
 !$omp parallel private(rhs_loc,j_lag,ffp,curved,goptmp,v,m,det,pt,psitmp,l,rop,gop,vcache,bcross_kappa,pani,gpsitmp,fpsi,ppsi) &
 !$omp private(cut_pts,cut_wts,qpts,qwts,nq,in_plasma) &
 !$omp reduction(+:itor_ffp) reduction(+:itor_press) reduction(+:estore) reduction(+:dflux_ffp)
@@ -3561,12 +3578,15 @@ allocate(rhs_loc(device%fe_rep%nce,3))
 allocate(rop(device%fe_rep%nce),vcache(device%fe_rep%nce))
 allocate(j_lag(device%fe_rep%nce))
 allocate(cut_pts(3,ncut_max),cut_wts(ncut_max)) ! Empty without cut cells
-!$omp do schedule(static)
+!$omp do schedule(runtime)
 do j=1,device%fe_rep%mesh%nc
   ! IF(self%cflag(j)==3)CYCLE ! Vacuum region (no source)
   IF(device%fe_rep%mesh%reg(j)/=1)CYCLE ! Only compute in plasma region
   call device%fe_rep%ncdofs(j,j_lag)
   rhs_loc=0.d0
+  IF(ordered)THEN ! Sums of this cell alone
+    itor_ffp=0.d0; itor_press=0.d0; estore=0.d0; dflux_ffp=0.d0
+  END IF
   DO l=1,device%fe_rep%nce
     vcache(l) = atmp(j_lag(l))
   END DO
@@ -3629,6 +3649,11 @@ do j=1,device%fe_rep%mesh%nc
       rhs_loc(l,:)=rhs_loc(l,:)+rop(l)*ffp
     end do
   end do
+  IF(ordered)THEN ! Added in cell order below
+    rhs_cell(:,:,j)=rhs_loc
+    sum_cell(:,j)=[itor_ffp,itor_press,estore,dflux_ffp]
+    CYCLE
+  END IF
   !---Get local to global DOF mapping
   do l=1,device%fe_rep%nce
     m = j_lag(l)
@@ -3642,6 +3667,23 @@ do j=1,device%fe_rep%mesh%nc
 end do
 deallocate(rhs_loc,j_lag,rop,vcache,cut_pts,cut_wts)
 !$omp end parallel
+CALL omp_set_schedule(sched_kind,sched_chunk)
+IF(ordered)THEN
+  !---Get local to global DOF mapping, in cell order (reproducible with the dynamic schedule)
+  allocate(j_lag(device%fe_rep%nce))
+  do j=1,device%fe_rep%mesh%nc
+    IF(device%fe_rep%mesh%reg(j)/=1)CYCLE
+    call device%fe_rep%ncdofs(j,j_lag)
+    btmp(j_lag)=btmp(j_lag)+rhs_cell(:,1,j)
+    b2tmp(j_lag)=b2tmp(j_lag)+rhs_cell(:,2,j)
+    b3tmp(j_lag)=b3tmp(j_lag)+rhs_cell(:,3,j)
+  end do
+  itor_ffp=SUM(sum_cell(1,:))
+  itor_press=SUM(sum_cell(2,:))
+  estore=SUM(sum_cell(3,:))
+  dflux_ffp=SUM(sum_cell(4,:))
+  deallocate(j_lag,rhs_cell,sum_cell)
+END IF
 CALL b%restore_local(btmp,add=.TRUE.)
 CALL b2%restore_local(b2tmp,add=.TRUE.)
 CALL b3%restore_local(b3tmp,add=.TRUE.)
@@ -3725,6 +3767,9 @@ END SUBROUTINE gs_plasma_cell_rule
 !!
 !! The point test is used while the LCFS is not set. Every plasma integral takes its rule from here and its points
 !! from @ref gs_plasma_cell_quad, so a further rule is one more case in these two routines.
+!!
+!! With `split_nlev` > 0 (@ref gs_split_setup) the point test uses the split rule in the cells the plasma boundary
+!! may cross (@ref gs_split_cell_select).
 !------------------------------------------------------------------------------
 SUBROUTINE gs_plasma_rule_setup(self,rule,maxpts,clipped)
 CLASS(gs_equil), INTENT(in) :: self !< G-S object
@@ -3738,6 +3783,8 @@ clipped=.FALSE.
 SELECT CASE(rule)
 CASE(gs_lcfs_point_test)
 CASE(gs_lcfs_cut_cells)
+  IF(self%device%split_quad%np>0)CALL oft_abort('Cut cells ("lcfs_rule" = 1) and "split_nlev" > 0 not supported together', &
+    'gs_plasma_rule_setup',__FILE__)
   maxpts=gs_cut_cell_maxpts(self%device%fe_rep%quad%np,self%nx_points+1)
   clipped=.TRUE.
 CASE DEFAULT
@@ -3748,8 +3795,8 @@ END SUBROUTINE gs_plasma_rule_setup
 !> Points and weights for an integral over the plasma part of a plasma-region cell (rule from
 !! @ref gs_plasma_rule_setup)
 !!
-!! With the point test these are the cell's standard rule; with cut cells they are those of
-!! @ref gs_plasma_cell_rule (the standard rule for cells wholly inside).
+!! With the point test these are the cell's standard rule, or the split rule where @ref gs_split_cell_select selects
+!! it; with cut cells they are those of @ref gs_plasma_cell_rule (the standard rule for cells wholly inside).
 !------------------------------------------------------------------------------
 SUBROUTINE gs_plasma_cell_quad(self,cell,rule,psi_vals,cut_pts,cut_wts,nq,qpts,qwts)
 CLASS(gs_equil), INTENT(inout) :: self !< G-S object
@@ -3761,11 +3808,23 @@ REAL(r8), TARGET, INTENT(inout) :: cut_wts(:) !< Weight storage [maxpts]
 INTEGER(i4), INTENT(out) :: nq !< Number of points (0 if the cell has no plasma)
 REAL(r8), POINTER, INTENT(out) :: qpts(:,:) !< Points in logical coordinates [3,nq]
 REAL(r8), POINTER, INTENT(out) :: qwts(:) !< Weights (fractions of the cell) [nq]
+INTEGER(i4) :: sel
 LOGICAL :: whole
 nq=self%device%fe_rep%quad%np
 qpts=>self%device%fe_rep%quad%pts
 qwts=>self%device%fe_rep%quad%wts
 SELECT CASE(rule)
+CASE(gs_lcfs_point_test)
+  IF(self%device%split_quad%np>0)THEN
+    sel=gs_split_cell_select(self,cell,psi_vals)
+    IF(sel<0)THEN
+      nq=0
+    ELSE IF(sel>0)THEN
+      nq=self%device%split_quad%np
+      qpts=>self%device%split_quad%pts
+      qwts=>self%device%split_quad%wts
+    END IF
+  END IF
 CASE(gs_lcfs_cut_cells)
   CALL gs_plasma_cell_rule(self,cell,psi_vals(self%device%fe_rep%mesh%lc(:,cell)),nq,cut_pts,cut_wts,whole)
   IF(whole)THEN
@@ -3776,6 +3835,27 @@ CASE(gs_lcfs_cut_cells)
   END IF
 END SELECT
 END SUBROUTINE gs_plasma_cell_quad
+!------------------------------------------------------------------------------
+!> Schedule of a cell loop of a plasma integral, and whether its sums are kept per cell (`ordered`)
+!!
+!! With the split rule (`split_nlev` > 0, @ref gs_split_setup) cells cost unequal amounts, so the loop is scheduled
+!! dynamically and the caller keeps each cell's sums and adds them in cell order, which makes the result independent
+!! of the schedule. Otherwise the loop keeps the static schedule and running sums. The schedule is the one used by
+!! `schedule(runtime)`; the caller restores the returned previous schedule after the loop.
+!------------------------------------------------------------------------------
+SUBROUTINE gs_plasma_loop_schedule(device,ordered,sched_kind,sched_chunk)
+CLASS(gs_factory), INTENT(in) :: device !< G-S factory/device object
+LOGICAL, INTENT(out) :: ordered !< Keep per-cell sums and add them in cell order?
+INTEGER(omp_sched_kind), INTENT(out) :: sched_kind !< Previous schedule kind
+INTEGER(i4), INTENT(out) :: sched_chunk !< Previous chunk size
+CALL omp_get_schedule(sched_kind,sched_chunk)
+ordered=(device%split_quad%np>0)
+IF(ordered)THEN
+  CALL omp_set_schedule(omp_sched_dynamic,16)
+ELSE
+  CALL omp_set_schedule(omp_sched_static,0)
+END IF
+END SUBROUTINE gs_plasma_loop_schedule
 !------------------------------------------------------------------------------
 !> Size of the point arrays needed by @ref gs_cut_cell_rule
 !------------------------------------------------------------------------------
@@ -4633,6 +4713,97 @@ END DO
 IF((self%nx_points>0).AND.ANY(self%x_cut/=0.d0))in_bounds=in_bounds.AND. &
   (DOT_PRODUCT(pt-self%x_points(:,self%nx_points),self%x_cut)>0.d0)
 end function gs_test_bounds
+!------------------------------------------------------------------------------
+!> Build the split rule for plasma integrals (the FE rule on each of the 4**split_nlev
+!! sub-triangles of the reference cell) and `split_pad`
+!!
+!! The interpolant deviates from the mid-range of its nodal values by at most \f$ \Lambda/2 \f$ times
+!! that range, with \f$ \Lambda \f$ the Lebesgue constant of the element (sampled, 10% margin).
+!------------------------------------------------------------------------------
+SUBROUTINE gs_split_setup(self)
+CLASS(gs_factory), INTENT(inout) :: self !< G-S object
+INTEGER(i4), PARAMETER :: nsamp = 60 !< Lattice divisions for sampling the Lebesgue function
+INTEGER(i4) :: ns,ia,ib,k,j
+REAL(r8) :: f(3),val,lsum,lam
+CALL self%split_quad%delete()
+IF(self%split_nlev<1)RETURN
+!---Lebesgue constant
+lam=1.d0
+DO ia=0,nsamp
+  DO ib=0,nsamp-ia
+    f=REAL([ia,ib,nsamp-ia-ib],r8)/nsamp
+    lsum=0.d0
+    DO j=1,self%fe_rep%nce
+      CALL oft_blag_eval(self%fe_rep,1,j,f,val)
+      lsum=lsum+ABS(val)
+    END DO
+    lam=MAX(lam,lsum)
+  END DO
+END DO
+self%split_pad=0.5d0*(1.1d0*lam-1.d0)
+!---Split rule
+ns=2**self%split_nlev
+self%split_quad%dim=self%fe_rep%quad%dim
+self%split_quad%order=self%fe_rep%quad%order
+self%split_quad%np=self%fe_rep%quad%np*ns**2
+ALLOCATE(self%split_quad%pts(SIZE(self%fe_rep%quad%pts,1),self%split_quad%np))
+ALLOCATE(self%split_quad%wts(self%split_quad%np))
+k=0
+DO ia=0,ns-1
+  DO ib=0,ns-1-ia
+    CALL add_tri([ia,ib],[ia+1,ib],[ia,ib+1])
+    IF(ia+ib<=ns-2)CALL add_tri([ia+1,ib],[ia+1,ib+1],[ia,ib+1])
+  END DO
+END DO
+CONTAINS
+!> Add the FE rule on the sub-triangle with lattice vertices v1, v2, v3
+SUBROUTINE add_tri(v1,v2,v3)
+INTEGER(i4), INTENT(in) :: v1(2),v2(2),v3(2)
+REAL(r8) :: fv(3,3)
+INTEGER(i4) :: m
+fv(:,1)=REAL([v1(1),v1(2),ns-v1(1)-v1(2)],r8)/ns
+fv(:,2)=REAL([v2(1),v2(2),ns-v2(1)-v2(2)],r8)/ns
+fv(:,3)=REAL([v3(1),v3(2),ns-v3(1)-v3(2)],r8)/ns
+DO m=1,self%fe_rep%quad%np
+  k=k+1
+  self%split_quad%pts(:,k)=MATMUL(fv,self%fe_rep%quad%pts(1:3,m))
+  self%split_quad%wts(k)=self%fe_rep%quad%wts(m)/REAL(ns**2,r8)
+END DO
+END SUBROUTINE add_tri
+END SUBROUTINE gs_split_setup
+!------------------------------------------------------------------------------
+!> Rule for `cell` when the split rule is set up (@ref gs_split_setup); used by @ref gs_plasma_cell_quad
+!!
+!! - -1: no points, \f$ \psi \f$ stays below the LCFS in the cell
+!! -  1: the split rule, if the plasma boundary (LCFS or X-point cut) may cross the cell or did earlier in the solve
+!!       (so the rule cannot switch back and forth)
+!! -  0: the cell's standard rule otherwise, and always while the LCFS is not set
+!------------------------------------------------------------------------------
+FUNCTION gs_split_cell_select(self,cell,vals) RESULT(sel)
+CLASS(gs_equil), INTENT(inout) :: self !< G-S object
+INTEGER(i4), INTENT(in) :: cell !< Cell index
+REAL(r8), INTENT(in) :: vals(:) !< Local \f$ \psi \f$ values
+INTEGER(i4) :: sel
+INTEGER(i4) :: k,jd(self%device%fe_rep%nce)
+REAL(r8) :: lo,hi,pad
+LOGICAL :: msk(3)
+sel=0
+IF(self%plasma_bounds(1)<-1.d98)RETURN
+CALL self%device%fe_rep%ncdofs(cell,jd)
+lo=MINVAL(vals(jd)); hi=MAXVAL(vals(jd))
+pad=self%device%split_pad*(hi-lo)
+IF(hi+pad<=self%plasma_bounds(1))THEN
+  sel=-1
+  RETURN
+END IF
+DO k=1,3
+  msk(k)=gs_test_bounds(self,self%device%fe_rep%mesh%r(1:2,self%device%fe_rep%mesh%lc(k,cell)))
+END DO
+IF(.NOT.ANY(msk))RETURN ! The mask is convex: no plasma in the cell
+IF(ALL(msk).AND.(lo-pad>self%plasma_bounds(1)).AND.(.NOT.self%split_cells(cell)))RETURN
+sel=1
+self%split_cells(cell)=.TRUE.
+END FUNCTION gs_split_cell_select
 !------------------------------------------------------------------------------
 !> Compute magnetic fields from Grad-Shafranov equilibrium
 !------------------------------------------------------------------------------
@@ -6450,6 +6621,7 @@ subroutine factory_destroy(self)
 class(gs_factory), intent(inout) :: self !< G-S object
 integer(i4) :: i,j
 IF(oft_debug_print(2))WRITE(*,*)"Destroying Grad-Shafranov factory object"
+CALL self%split_quad%delete()
 IF(ASSOCIATED(self%gs_zerob_bc))THEN
   CALL self%gs_zerob_bc%delete()
   DEALLOCATE(self%gs_zerob_bc)
@@ -6579,6 +6751,7 @@ IF(ASSOCIATED(self%mirnov_targets))DEALLOCATE(self%mirnov_targets)
 IF(ASSOCIATED(self%coil_reg_mat))DEALLOCATE(self%coil_reg_mat)
 IF(ASSOCIATED(self%coil_reg_targets))DEALLOCATE(self%coil_reg_targets)
 IF(ASSOCIATED(self%coil_currs))DEALLOCATE(self%coil_currs)
+IF(ASSOCIATED(self%split_cells))DEALLOCATE(self%split_cells)
 !---Destroy solution fields
 IF(ASSOCIATED(self%psi))THEN
   CALL self%psi%delete()

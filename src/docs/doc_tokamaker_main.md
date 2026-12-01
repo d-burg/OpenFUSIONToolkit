@@ -108,6 +108,28 @@ mygs.settings.lcfs_rule = 0
 mygs.update_settings()
 ```
 
+\subsection doc_gs_main_lcfs_split Splitting boundary cells (split_nlev)
+The argument `split_nlev` of \ref OpenFUSIONToolkit.TokaMaker._core.TokaMaker.setup_model "setup_model()" (default `0`,
+no splitting) makes every plasma integral split the plasma-region cells that the plasma boundary may cross into
+\f$ 4^{split\_nlev} \f$ sub-triangles, each integrated with the cell's quadrature rule. A cell is split when the range
+of its nodal \f$ \psi \f$ values, widened by a bound on how far the interpolant can overshoot them, includes
+\f$ \psi_{LCFS} \f$, or when the X-point cuts separate its vertices. A split cell keeps the split rule for the rest of
+the solve, so the rule cannot switch back and forth between iterations; cells whose widened range lies below
+\f$ \psi_{LCFS} \f$ get no points.
+
+- With the point test (`lcfs_rule = 0`) each point of the sub-triangles is tested. The plasma region is sampled more
+  finely, but the integrals still change in steps when a point crosses the boundary.
+- With cut cells (`lcfs_rule = 1`) the cut-cell rule is applied on each sub-triangle, with \f$ \psi \f$ at the
+  sub-triangle vertices taken from the finite-element interpolant. The boundary is then resolved on the sub-triangles,
+  and the integrals stay continuous while the set of split cells is fixed. When a cell wholly inside the plasma is
+  first split, its integrals change once, by the difference between the two rules on that cell.
+
+Splitting reduces the boundary discretization error of the plasma integrals at extra cost. On the ITER test case with
+a finite pressure gradient at the LCFS (order 2, a fixed \f$ \psi \f$), the plasma current with cut cells differs
+from its level-4 value by 2.6e-5, 7.7e-6 and 2.9e-6 (relative) at levels 0, 1 and 2. On the same case a solve at level
+2 takes about twice the time per nonlinear iteration of the unsplit rules (1 thread; 28 ms against 15 ms with cut
+cells), so the default is no splitting.
+
 \section doc_gs_main_mesh Building meshes using gs_Domain
 TokaMaker includes built-in meshing functionality through the \ref OpenFUSIONToolkit.TokaMaker.meshing.gs_Domain "gs_Domain" class,
 which leverages the [triangle](https://pypi.org/project/triangle/) python package to generated unstructured triangular grids.

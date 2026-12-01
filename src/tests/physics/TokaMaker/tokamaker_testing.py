@@ -280,13 +280,16 @@ def create_ITER_mesh(mesh_resolution=1.0,filename='ITER_mesh.h5'):
     save_gs_mesh(mesh_pts,mesh_lc,mesh_reg,coil_dict,cond_dict,filename)
 
 
-def setup_ITER_gs(myOFT,fe_order,F0=5.3*6.2,maxits=None,mesh_file='ITER_mesh.h5'):
-    '''Create a TokaMaker object on the ITER mesh (see `create_ITER_mesh`); F0 = B0*R0 with B0 = 5.3 T at R0 = 6.2 m'''
+def setup_ITER_gs(myOFT,fe_order,F0=5.3*6.2,maxits=None,mesh_file='ITER_mesh.h5',split_nlev=None):
+    '''Create a TokaMaker object on the ITER mesh (see `create_ITER_mesh`); F0 = B0*R0 with B0 = 5.3 T at R0 = 6.2 m;
+    `split_nlev` is passed to `setup_model` when given'''
     mygs = TokaMaker(myOFT)
     mesh_pts,mesh_lc,mesh_reg,coil_dict,cond_dict = load_gs_mesh(mesh_file)
     if maxits is not None:
         mygs.settings.maxits = maxits
-    mygs.setup_model(mesh_pts, mesh_lc, reg=mesh_reg, cond_dict=cond_dict, coil_dict=coil_dict, order=fe_order, F0=F0)
+    split_kwargs = {} if split_nlev is None else {'split_nlev': split_nlev}
+    mygs.setup_model(mesh_pts, mesh_lc, reg=mesh_reg, cond_dict=cond_dict, coil_dict=coil_dict, order=fe_order, F0=F0,
+                     **split_kwargs)
     return mygs
 
 

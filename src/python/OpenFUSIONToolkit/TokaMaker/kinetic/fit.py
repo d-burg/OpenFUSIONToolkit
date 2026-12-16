@@ -281,27 +281,6 @@ above, bit for bit).  ``"active_set"`` is an OPTION that CHANGES THE STOPPING CR
   degrees of freedom.  Under ``"none"`` the covariance is the default one; ``record["bounds"]`` is present whenever a
   parameter ends on a bound.
 
-Floor gate (:attr:`.current_model.CurrentModelSettings.floor_gate`; ``"model"`` by default, the fit described above, bit
-for bit).  With ``"corrected"`` (an OPTION; it changes the current model where it acts, not approved as a default) the
-q floor and its mixing are switched off where the unfloored corrected state (all sources at the plain resistivity)
-already has q >= ``q_floor`` everywhere (:mod:`.current_model`).  The branch (``"open"``: the model rule;
-``"closed"``: no floor) is a discontinuity of the forward map, so inside a fit it is decided ONCE per center and held
-(:data:`GATE_CENTER_RULE`):
-
-* every assembly records the branch it used and the unfloored corrected q_min (``core["floor_gate"]``); the first
-  center is solved under ``"open"``; at every new center (the first, the first with the ramp-up term, every accepted
-  trial, an accepted final Gauss-Newton step) the branch is decided from that center's own q_min; when it differs
-  from the held one, the hold changes and the center is re-solved once (a consistent solve from its own state) under
-  the new branch, which replaces it; the branch is not decided again from the re-solved center (a disagreement is
-  recorded); a failed re-solve leaves the hold and the center as they were;
-* consequences, all recorded in ``record["floor_gate"]`` (per center: held, decided, q_min, chi^2 before and after the
-  re-solve; the number of changes): a trial is always compared with a center of the same branch; after a change
-  chi^2 can be higher than before the step; test (c)'s history of relative decreases is cleared (its window is
-  refilled under the new branch: it can only stop later); the step Jacobian (``"broyden"``) is discarded; the noise
-  is the one measured at the first center; when the converged tests held and the accepted final Gauss-Newton step's
-  center decides another branch, the converged verdict is withdrawn and the iterations continue.  No hysteresis: a
-  branch can change back at a later center (bounded by ``max_iter``; counted).
-
 @authors Daniel Burgess
 @date November 2026
 @ingroup doxy_oft_python
@@ -424,14 +403,6 @@ BOUND_HANDLINGS = ("none", "active_set")
 #: Shrink factors of a column's first step when its solve failed and the opposite step leaves the bounds
 #: (``bound_handling="active_set"`` only; module docstring "Bound handling").
 COLUMN_SHRINK_STEPS = (0.5, 0.25)
-#: The floor gate's rule at the centers of a fit (module docstring "Floor gate"; recorded in ``record["floor_gate"]``).
-GATE_CENTER_RULE = (
-    "floor_gate 'corrected': the branch ('open': the model rule of the q floor; 'closed': no floor, no mixing) is held "
-    "for every assembly of a fit; the first center is solved under 'open'; at every new center the branch is decided "
-    "from that center's own unfloored corrected q_min (closed iff q_min >= q_floor); a center whose decision differs "
-    "from the held branch is re-solved once under the decided branch and replaced by the re-solve (not decided again); "
-    "on a change test (c)'s history is cleared and the step Jacobian discarded; a change at the accepted final "
-    "Gauss-Newton step withdraws the converged verdict and the iterations continue")
 #: What ``record["bounds"]`` states (recorded with it).
 BOUND_RECORD_RULE = (
     "at_bound: the returned value equals a bound exactly (theta is clipped to the bounds, so a bound that acts leaves "
@@ -2386,10 +2357,6 @@ def _reconstruct_checked(fm, kin, src, cfg, settings=None, params0=None, start=N
     start_box = {} if start_box_out is None else start_box_out
     parent = _cm.current_branch_log()             # the branch log: a record only
     blog, token = _cm.open_branch_log()
-    # the OPTIONAL floor gate (floor_gate "corrected"; module docstring "Floor gate"): one hold per fit
-    ghold = gtoken = None
-    if _floor_gate_on(cfg):
-        ghold, gtoken = _cm.open_gate_hold("open")
     try:
         eff = _speed.effective(speed)                 # the default SpeedSettings() when none is given
         _speed.check_speed(eff, fm)
@@ -2401,8 +2368,6 @@ def _reconstruct_checked(fm, kin, src, cfg, settings=None, params0=None, start=N
                                initial_profiles=initial_profiles, label=label, speed=speed,
                                start_box=start_box, record_settings=record_settings, **dkw)
     finally:
-        if gtoken is not None:
-            _cm.close_gate_hold(gtoken)
         _cm.close_branch_log(token)
         if parent is not None:
             # a fit inside another log (opened by a caller): its assemblies belong to that log too
@@ -2415,13 +2380,10 @@ def _reconstruct_checked(fm, kin, src, cfg, settings=None, params0=None, start=N
         def complete():
             n_log = len(blog)
             tok = _cm.reopen_branch_log(blog)
-            gtok = _cm.reopen_gate_hold(ghold) if ghold is not None else None
             try:
                 with _speed.speed_scope(eff):
                     done = inner()
             finally:
-                if gtok is not None:
-                    _cm.close_gate_hold(gtok)
                 _cm.close_branch_log(tok)
                 if parent is not None:
                     parent.extend(dict(e, nested_fit=str(label)) for e in blog[n_log:] if isinstance(e, dict))
@@ -2429,23 +2391,6 @@ def _reconstruct_checked(fm, kin, src, cfg, settings=None, params0=None, start=N
 
         defer_box["complete"] = complete
     return out
-
-
-def _floor_gate_on(cfg):
-    """True when the OPTIONAL floor gate is in use (``floor_gate="corrected"`` with the q floor)."""
-    return (getattr(cfg, "floor_gate", "model") == "corrected"
-            and getattr(cfg, "core_relaxation", None) == "q_floor")
-
-
-def _gate_decision(c, q_floor):
-    """The floor gate's branch decided from a center's own state (its assembly's unfloored corrected q_min against
-    ``q_floor``; module docstring "Floor gate"), with that q_min; ``(None, None)`` when the assembly has no gate record."""
-    g = (((c.get("res").assembly or {}).get("core") or {}).get("floor_gate")
-         if c is not None and c.get("res") is not None else None)
-    if not g or g.get("q_min_unfloored_corrected") is None:
-        return None, None
-    q = float(g["q_min_unfloored_corrected"])
-    return ("closed" if q >= float(q_floor) else "open"), q
 
 
 def _note_jacobian(jacobians, log, i0, c, lab):
@@ -2516,8 +2461,6 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
             (n_d, _i_d, t_d), (n_c, _i_c, t_c) = segments
             rec["n_solves"] = (n_d - n0) + (fm.n_solves - n_c)
             rec["wall_s"] = round((t_d - t_all) + (time.perf_counter() - t_c), 2)
-        if gate_rec is not None:
-            gate_rec["final_branch"] = ghold["branch"]
         # the failed-trial stopping budget (counted over the whole fit) and the failed trial steps of every iteration:
         # a record only, nothing reads it
         rec["failed_trials"] = dict(
@@ -2674,57 +2617,12 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
         c["geometry"] = model.geometry_of(res, c["snap"])
         return c
 
-    # the OPTIONAL floor gate (floor_gate "corrected"; module docstring "Floor gate"): the branch is decided once per
-    # center from the center's own unfloored corrected q_min and held (the hold of _reconstruct_checked) for the
-    # center's columns, trials and noise solves; a center whose decision differs from the held branch is re-solved
-    # once under the decided branch
-    ghold = _cm.current_gate_hold() if _floor_gate_on(cfg) else None
-    gate_rec = None
-    if ghold is not None:
-        gate_rec = dict(rule="corrected", q_floor=float(cfg.q_floor), start_branch=ghold["branch"], centers=[],
-                        n_branch_changes=0, n_resolve_failed=0, n_converged_withdrawn=0,
-                        rule_text=GATE_CENTER_RULE)
-        rec["floor_gate"] = gate_rec
-
-    def gate_center(c, lab):
-        """The floor gate at a new center ``c`` (module docstring "Floor gate"): returns ``(center, changed)``."""
-        if ghold is None or c is None:
-            return c, False
-        dec, q = _gate_decision(c, cfg.q_floor)
-        held = ghold["branch"]
-        row = dict(label=lab, held=held, decided=dec, q_min_unfloored_corrected=q,
-                   chi2_objective=c["chi2"]["objective"], changed=False)
-        gate_rec["centers"].append(row)
-        if dec is None or dec == held:
-            return c, False
-        ghold["branch"] = dec
-        c2, res2 = evaluate(c["theta"], c["snap"], f"{lab}:gate_resolve", ref_index=ref_index,
-                            start_geometry=c.get("geometry"))
-        if c2 is None:
-            # the re-solve failed: the held branch and the center stay as they were (recorded)
-            ghold["branch"] = held
-            fm.restore(c["snap"])
-            fm.probe_correction = c["probe_correction"].copy()
-            gate_rec["n_resolve_failed"] += 1
-            row.update(resolve_failed=str(res2.status))
-            return c, False
-        dec2, q2 = _gate_decision(c2, cfg.q_floor)
-        gate_rec["n_branch_changes"] += 1
-        row.update(changed=True, branch_after=dec, chi2_objective_after=c2["chi2"]["objective"],
-                   q_min_unfloored_corrected_after=q2, decision_after_resolve=dec2,
-                   decision_after_resolve_disagrees=bool(dec2 is not None and dec2 != dec),
-                   resolve_passes=res2.passes)
-        return c2, True
-
     if isinstance(start, np.ndarray):
         fm.set_psi(start)
         start = None
     if start is not None:
         fm.restore(start)
     center, res0 = evaluate(th, None, f"{label}:center0", initial_profiles)
-    if center is not None and ghold is not None:
-        ref_index = center["index"]
-        center, _ = gate_center(center, f"{label}:center0")
     rec["center0"] = dict(status=res0.status, passes=res0.passes, wall_s=res0.wall_s,
                           passes_record=res0.record.get("passes"), reason=res0.record.get("reason"),
                           q_check=res0.record.get("q_check"))
@@ -2784,8 +2682,6 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                 return finish("failed_initial_consistency", None)
             center, res0 = c_r, res_r
             ref_index = center["index"]
-            if ghold is not None:
-                center, _ = gate_center(center, f"{label}:center0_ramp")
             if start_box is not None:
                 start_box["params"] = model.to_params(th, names, base)
             asm_r = (center["res"].assembly or {}).get("ramp") or {}
@@ -3100,14 +2996,6 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
     step_scale = np.array([model.spec(n, settings)["step0"] for n in names]) if broyden else None
     active = settings.bound_handling == "active_set"
 
-    def gate_changed():
-        # the floor gate changed the branch at a new center (module docstring "Floor gate"): the relative-decrease
-        # history of test (c) belongs to the other branch's objective and is cleared (test (c) then needs its window
-        # of accepted steps under the new branch); the step Jacobian is discarded (fresh consistent columns next)
-        rel_hist.clear()
-        if bro is not None:
-            bro["J"] = None
-
     def tests(A_, g_, theta_, noise_chi2=None):
         # the stopping tests (module docstring) at a center with parameters theta_; with a parameter pinned on a bound
         # both verdicts are recorded ("Bound handling"); the free-set verdict decides under bound_handling="active_set"
@@ -3284,11 +3172,6 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                     lam = max(lam * settings.lm_down, settings.lm_lambda_min)
                     accepted = True
                     entry.update(accepted=True, dchi2=dchi)
-                    if ghold is not None:
-                        center, gchg = gate_center(center, f"{label}:it{it}")
-                        if gchg:
-                            gate_changed()
-                            entry["floor_gate_change"] = gate_rec["centers"][-1]
                 else:
                     lam *= settings.lm_up
                     restore_center(center)
@@ -3373,18 +3256,6 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                     fin["accepted"] = False
                     restore_center(center)
                 entry["final_gn_step"] = fin
-                if ghold is not None and fin["accepted"]:
-                    center, gchg = gate_center(center, f"{label}:it{it}:final_gn")
-                    if gchg:
-                        # the final center decided another branch: its objective's convergence was never tested, so
-                        # the converged verdict is withdrawn and the iterations go on (module docstring "Floor gate")
-                        gate_changed()
-                        fin["floor_gate_change"] = gate_rec["centers"][-1]
-                        entry["converged_withdrawn"] = ("the floor gate's branch changed at the accepted final "
-                                                        "Gauss-Newton step's center; iterations continue")
-                        gate_rec["n_converged_withdrawn"] += 1
-                        log.append(entry)
-                        continue
             status = convergence_label(stop, entry.get("final_gn_step"))
             log.append(entry)
             break

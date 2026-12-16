@@ -39,7 +39,15 @@ Physics (all in Python, iterated with the geometry):
     among the sources minus the one without), so the floor never cancels them and the fit may pull q
     below the floor where the data demand it; where the floor does not act the state is the steady
     state with the corrections among the sources, to the bit.  No sawtooth parameter, crash time or
-    amplitude is used.  What the floor did is recorded (``core``; :func:`floor_effect_record`);
+    amplitude is used.  What the floor did is recorded (``core``; :func:`floor_effect_record`).
+    OPTIONAL gate on the corrected state (:attr:`CurrentModelSettings.floor_gate`, :data:`FLOOR_GATES`;
+    ``"model"`` by default, the rule above bit for bit): with ``"corrected"`` the floor (and its mixing) is
+    switched off where the steady state of ALL sources (model, corrections, core term, ramp-up term) at the
+    plain resistivity -- the "unfloored corrected state" -- already has q >= ``q_floor`` on every face; that
+    state is then the assembly's state.  Inside a fit the branch is decided once per center and held for
+    that center's Jacobian columns, trials and noise solves (:func:`open_gate_hold`; :mod:`.fit`, "Floor
+    gate"); every assembly records the branch used and the unfloored corrected state's q_min
+    (``core["floor_gate"]``);
   - ``"none"``: the plain steady state, q unconstrained.
 
   Every assembly records the treatment, ``q_floor``, whether the floor acted, the
@@ -298,6 +306,14 @@ CORRECTION_PRIOR_FLAG_LEVEL = 50.0
 #: Core treatments of the current model (:attr:`CurrentModelSettings.core_relaxation`, module docstring):
 #: ``"q_floor"`` (default; time-averaged, q held at ``q_floor``) and ``"none"``.
 CORE_RELAXATIONS = ("q_floor", "none")
+#: Gates of the q floor (:attr:`CurrentModelSettings.floor_gate`, module docstring): ``"model"`` (default; the floor's
+#: branch from the plain model state alone) and ``"corrected"`` (an option: the floor and its mixing are off where
+#: the unfloored corrected state already has q >= q_floor on every face; the comparison is with q_floor itself, no
+#: other constant).
+FLOOR_GATES = ("model", "corrected")
+#: The gate's two branches (``"corrected"``): ``"open"`` (the floor rule of the model state applies, as with
+#: ``"model"``) and ``"closed"`` (the floor and its mixing are off; the state is the unfloored corrected state).
+FLOOR_GATE_BRANCHES = ("open", "closed")
 
 class ModelFailure(RuntimeError):
     """A model evaluation that cannot produce a profile."""
@@ -478,6 +494,9 @@ class CurrentModelSettings:
     # sawtooth.FLOOR_MIXINGS): "none" (default, the floor through the resistivity alone), "tapered" or "complete";
     # needs core_relaxation "q_floor"; left out of as_dict when "none"
     floor_mixing: str = "none"
+    # OPTIONAL gate of the floor on the corrected state (FLOOR_GATES; module docstring): "model" (default) or
+    # "corrected"; needs core_relaxation "q_floor"; left out of as_dict when "model"
+    floor_gate: str = "model"
     corr_prior_flag_level: float = CORRECTION_PRIOR_FLAG_LEVEL   # diagnostic flag level of the corrections' prior
     #                                                              chi^2 (correction_prior_record; steers nothing)
     profile_points: Optional[int] = None  # one point count N for the grids of PROFILE_POINT_GRIDS (None: each grid
@@ -500,6 +519,10 @@ class CurrentModelSettings:
             raise ValueError(f"floor_mixing must be one of {_saw.FLOOR_MIXINGS}")
         if self.floor_mixing != "none" and self.core_relaxation != "q_floor":
             raise ValueError("floor_mixing acts in the q floor's region: it needs core_relaxation 'q_floor'")
+        if self.floor_gate not in FLOOR_GATES:
+            raise ValueError(f"floor_gate must be one of {FLOOR_GATES}")
+        if self.floor_gate != "model" and self.core_relaxation != "q_floor":
+            raise ValueError("floor_gate gates the q floor: it needs core_relaxation 'q_floor'")
         qf = float(self.q_floor)
         if not (np.isfinite(qf) and qf > 0.0):
             raise ValueError("q_floor must be finite and > 0")
@@ -538,6 +561,8 @@ class CurrentModelSettings:
             d.pop("profile_points", None)        # the default leaves records as they were before the setting existed
         if d.get("floor_mixing") == "none":
             d.pop("floor_mixing", None)          # likewise
+        if d.get("floor_gate") == "model":
+            d.pop("floor_gate", None)            # likewise
         if self.knots is None:
             d["knots"] = dict(generated_per_pass=True, **self.knot_settings.as_dict())
         else:
@@ -1142,6 +1167,11 @@ def assemble(lag, kin, src, params, cfg, ip):
     rf = CurrentState.uniform_faces(cfg.n_cells)
     s_ramp = ramp_rate(p)
     ramp = pre_floor = None
+    # the OPTIONAL gate on the corrected state (floor_gate "corrected"): the branch held by the fit for this center
+    # (open_gate_hold), None outside a fit (decided here)
+    gate_on = cfg.core_relaxation == "q_floor" and getattr(cfg, "floor_gate", "model") == "corrected"
+    gate_hold = _FLOOR_GATE_HOLD.get() if gate_on else None
+    gate_held = None if gate_hold is None else gate_hold["branch"]
     if s_ramp is not None:
         # the OPTIONAL ramp-up term (ramp_term): made from the MODEL's steady state (bootstrap + driven current, with
         # the q floor where it acts), then given to the solver among the corrections' sources (after the floor)
@@ -1151,7 +1181,11 @@ def assemble(lag, kin, src, params, cfg, ip):
             st_f, floor_rec, sol_f_used = _saw.resistive_floor_steady(sol_m, rf, cfg.q_floor,
                                                                         mixing=cfg.floor_mixing)
             pre_floor = (sol_m, st_m, st_f, floor_rec, sol_f_used)
-            ramp = ramp_term(sol_f_used, st_f, rf, s_ramp, lag, cfg, ipv)
+            if gate_held == "closed":
+                # the gate holds the floor off: the term from the plain model state (the floor does not act)
+                ramp = ramp_term(sol_m, st_m, rf, s_ramp, lag, cfg, ipv)
+            else:
+                ramp = ramp_term(sol_f_used, st_f, rf, s_ramp, lag, cfg, ipv)
         else:
             ramp = ramp_term(sol_m, st_m, rf, s_ramp, lag, cfg, ipv)
     ramp_fn = None if ramp is None else ramp["fn"]
@@ -1200,6 +1234,41 @@ def assemble(lag, kin, src, params, cfg, ip):
                 # core term's and ramp-up term's own, unmixed
                 sol_prof.noninductive_modifier = sol_f_used.resistivity_modifier.added_mixing(sol_m.jni_fn)
         saw.update(mode="q floor, resistive (time-averaged state; the corrections added after the floor)")
+        if gate_on:
+            # the OPTIONAL gate (module docstring): q of the unfloored corrected state (all sources, plain
+            # resistivity; without corrections the plain model state), compared with q_floor itself
+            st_g = st_c if has_corr else st_m
+            q_g = _saw.face_q(st_g, sol_m.geometry_at(st_m.time).phi_b)
+            j_g = int(np.argmin(np.where(np.isfinite(q_g), q_g, -np.inf)))
+            qmin_g = float(np.min(np.where(np.isfinite(q_g), q_g, -np.inf)))
+            decided = "closed" if qmin_g >= float(cfg.q_floor) else "open"
+            use = gate_held if gate_held is not None else decided
+            grec = dict(rule="corrected", held=gate_held, decided_here=decided, used=use,
+                        q_min_unfloored_corrected=qmin_g, rho_q_min_unfloored_corrected=float(rf[j_g]),
+                        q_axis_unfloored_corrected=float(q_g[0]), model_rule_acted=bool(floor_rec.get("acted")),
+                        closed_the_floor=False)
+            if use == "closed" and floor_rec.get("acted"):
+                if gate_held is None and ramp is not None:
+                    # outside a fit (no hold): the ramp-up term again from the plain model state, and the state with it
+                    ramp = ramp_term(sol_m, st_m, rf, s_ramp, lag, cfg, ipv)
+                    ramp_fn = ramp["fn"]
+                    if core_fn is None:
+                        extra = ramp_fn
+                    else:
+                        def extra(rho, _a=core_fn, _b=ramp_fn):
+                            return _a(rho) + _b(rho)
+                    sol = build_solver(lag, jni_ge, ipv, extra_jni=extra,
+                                       extra_layer=None if core_in is None else core_in["layer"])
+                    st_c = sol.steady_state(rf)
+                    grec["ramp_rebuilt_from_plain_model"] = True
+                state = st_c if has_corr else st_m
+                sol_prof = sol
+                grec["closed_the_floor"] = True
+                grec["model_rule_floor"] = {k: floor_rec.get(k) for k in GATE_MODEL_RULE_KEYS}
+                floor_rec = _gated_floor_record(floor_rec)
+                saw.update(mode="q floor CLOSED by the gate on the corrected state (floor_gate 'corrected'): the "
+                                "steady state of all sources at the plain resistivity")
+            floor_rec = dict(floor_rec, floor_gate=grec)
     else:
         state = sol.steady_state(rf)
         floor_rec = dict(core_relaxation="none")
@@ -1320,6 +1389,29 @@ def assemble(lag, kin, src, params, cfg, ip):
         # the OPTIONAL ramp-up term's record (present whenever s_ramp is given, 0 included)
         out["ramp"] = ramp["record"]
     _log_assembly(core)          # the floor's branch, to the open branch log: a record only
+    return out
+
+
+#: The keys of the floor the model rule would have applied, kept in ``core["floor_gate"]["model_rule_floor"]`` where
+#: the gate closed it (a record only).
+GATE_MODEL_RULE_KEYS = ("floor_branch", "rho_floor", "q_min_after", "q_axis_after", "q_floor_met", "n_cells_flattened",
+                        "n_steady_states")
+
+
+def _gated_floor_record(rec):
+    """The floor record of an assembly whose floor the gate closed: the plain model state's entries kept, the floor's
+    own entries as where nothing acts (``acted`` False, no region, the 'after' values equal to the 'before' values,
+    zero changes); ``floor_branch`` stays the model rule's (what the floor would have done is in
+    ``floor_gate["model_rule_floor"]``)."""
+    keep = ("core_relaxation", "q_floor", "floor_rule", "floor_branch", "q_min_before", "rho_q_min_before",
+            "q_axis_before", "q_edge", "rho_floor_crossings", "floor_mixing", "floor_edge")
+    out = {k: rec[k] for k in keep if k in rec}
+    out.update(acted=False, n_cells_flattened=0, n_cells_cut=0, rho_floor=None, rho_floor_inner=None,
+               eta_ratio_inv_to_axis=None, q_min_after=rec.get("q_min_before"),
+               rho_q_min_after=rec.get("rho_q_min_before"), q_axis_after=rec.get("q_axis_before"),
+               q_floor_met=bool(rec.get("q_min_before") is not None and rec["q_min_before"] >= rec["q_floor"]),
+               n_steady_states=rec.get("n_steady_states"), d_enclosed_current_max_over_ip=0.0, d_psi_axis_cell=0.0,
+               d_v_loop_rel=0.0, d_li3=0.0, current_moved_outside_over_ip=0.0)
     return out
 
 
@@ -1501,6 +1593,36 @@ def current_branch_log():
     return _ASSEMBLY_LOG.get()
 
 
+#: The OPTIONAL floor gate's held branch (``floor_gate="corrected"``; :data:`FLOOR_GATE_BRANCHES`): a dict
+#: ``{"branch": ...}`` that :func:`.fit.reconstruct` opens per fit and sets at every center, or None (outside a fit:
+#: every assembly decides its own branch).  :func:`assemble` reads it only with ``floor_gate="corrected"``.
+_FLOOR_GATE_HOLD = contextvars.ContextVar("kinetic_floor_gate_hold", default=None)
+
+
+def open_gate_hold(branch="open"):
+    """Open a floor-gate hold (:data:`_FLOOR_GATE_HOLD`) with ``branch``; returns ``(hold, token)``; close it with
+    :func:`close_gate_hold`."""
+    if branch not in FLOOR_GATE_BRANCHES:
+        raise ValueError(f"branch must be one of {FLOOR_GATE_BRANCHES}")
+    hold = dict(branch=branch)
+    return hold, _FLOOR_GATE_HOLD.set(hold)
+
+
+def reopen_gate_hold(hold):
+    """Open an existing hold again (a deferred final Jacobian); returns the token for :func:`close_gate_hold`."""
+    return _FLOOR_GATE_HOLD.set(hold)
+
+
+def close_gate_hold(token):
+    """Close the hold opened with ``token``."""
+    _FLOOR_GATE_HOLD.reset(token)
+
+
+def current_gate_hold():
+    """The open floor-gate hold, or None."""
+    return _FLOOR_GATE_HOLD.get()
+
+
 def _log_assembly(core):
     """Append the floor branch of one assembly to the open branch log (a record only).  Entry: the branch
     (:data:`.sawtooth.FLOOR_BRANCHES`, None for another core treatment), the floor and the plain model state's axis
@@ -1509,7 +1631,12 @@ def _log_assembly(core):
     if log is None:
         return
     c = core or {}
-    log.append(dict(branch=c.get("floor_branch"), q_floor=c.get("q_floor"), q_axis_plain=c.get("q_axis_before")))
+    ent = dict(branch=c.get("floor_branch"), q_floor=c.get("q_floor"), q_axis_plain=c.get("q_axis_before"))
+    if c.get("floor_gate") is not None:
+        g = c["floor_gate"]
+        ent.update(gate_used=g.get("used"), gate_held=g.get("held"),
+                   q_min_unfloored_corrected=g.get("q_min_unfloored_corrected"))
+    log.append(ent)
 
 
 def branch_flip_record(log, jacobians=None, final_core=None):
@@ -1541,6 +1668,14 @@ def branch_flip_record(log, jacobians=None, final_core=None):
                min_abs_plain_q_axis_minus_floor=min(devs) if devs else None,
                final_branch=(final_core or {}).get("floor_branch"),
                note="record only: nothing reads it")
+    gu = [e.get("gate_used") for e in ents if "gate_used" in e]
+    if gu:
+        # the OPTIONAL floor gate (floor_gate "corrected"): the branch each assembly used, and changes in call order
+        gcount = {}
+        for b in gu:
+            gcount[str(b)] = gcount.get(str(b), 0) + 1
+        out.update(gate_assemblies_per_branch=gcount,
+                   gate_n_changes_in_call_order=sum(1 for a, b in zip(gu[:-1], gu[1:]) if a != b))
     return out
 
 

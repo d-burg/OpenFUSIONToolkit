@@ -1849,7 +1849,8 @@ def _check_oft_env(oft_env, nthreads):
 def fit_kinetic_slice(discharge_file, t, *, mesh, export_mesh=None, beam_description=None, ida_lite=None, profile_source="ida_lite",
                       profile_tree=None, fast_ion_source="classical_slowing_down", out_dir=None, setup_only=False, on_refusal="raise",
                       write_gfile="converged", fit_settings=None, beam_time_axis=None, ida_lite_time_unit="ms",
-                      label=None, oft_env=None, export_rescore=True, core_mode=False, floor_edge="sharp", **overrides):
+                      label=None, oft_env=None, export_rescore=True, core_mode=False, floor_edge="sharp",
+                      core_options=None, **overrides):
     '''Kinetic reconstruction of the slice ``t`` of a discharge file, with the stated defaults
     :data:`.kinetic_defaults.KINETIC_DEFAULTS` (any of them replaced by a keyword of the same name).
 
@@ -1944,7 +1945,11 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, export_mesh=None, beam_descrip
     ``kinetic.fit.core_mode_settings`` (bound_handling "active_set", the core term ``a_core`` free, the tapered mixing
     of the non-inductive current in the q floor's region) applied to ``fit_settings`` and the model settings;
     recorded as ``record["core_mode"]``.  It changes the stopping criterion (bound handling) and the model; not approved
-    as a default
+    as a default.  A variant NAME of ``kinetic.fit.CORE_MODE_VARIANTS`` (NON-DEFAULT): ``"legacy"`` (the same settings
+    as True) or ``"clean"`` (one two-sided core amplitude with its Gaussian prior, bound handling "none", no mixing,
+    the fixed radius, the sharp edge); recorded as ``record["core_mode"]`` with the resolved options
+    @param core_options Keyword overrides of a named core-mode variant (``kinetic.fit.CORE_MODE_OPTIONS``: ``bounds``,
+    ``bound_handling``, ``radius``, ``mixing``, ``edge``; None: the variant as named); refused without a variant name
     @param floor_edge ``"sharp"`` (default): the q floor's conductivity cap with its corner.  ``"smooth"``: the
     NON-DEFAULT smooth edge (``kinetic.current_model.CurrentModelSettings.floor_edge``, ``kinetic.sawtooth`` eq. F3),
     applied to the model settings (with ``core_mode`` as well); recorded as ``record["floor_options"]``
@@ -2068,7 +2073,8 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, export_mesh=None, beam_descrip
             out = _run(discharge_file, t, mesh, ida_lite, beam_description, vals, rec, stage, gpath, setup_only,
                        fit_settings, beam_time_axis, ida_lite_time_unit, label, out_dir, write_gfile, paths,
                        profile_source, profile_tree, fast_ion_source, export_mesh if export_on else None, oft_env,
-                       bool(export_rescore), bool(core_mode), dict(floor_edge=floor_edge))
+                       bool(export_rescore), _core_mode_arg(core_mode, core_options, floor_edge),
+                       dict(floor_edge=floor_edge))
             return finish(**out)
     except ValueError as exc:
         rec["refusal"] = {"class": type(exc).__name__, "message": str(exc), "stage": stage[0]}
@@ -2083,6 +2089,28 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, export_mesh=None, beam_descrip
         if "record" in paths:
             finish("exception")
         raise
+
+
+def _core_mode_arg(core_mode, core_options, floor_edge):
+    """The front end's ``core_mode`` and ``core_options`` checked (``fit_kinetic_slice``): False, True or
+    ``(variant, options)`` with the options resolved by ``kinetic.fit.core_mode_options``.  Refuses an unknown value,
+    options without a variant name, and an ``edge`` option that contradicts a non-default ``floor_edge``."""
+    from OpenFUSIONToolkit.TokaMaker.kinetic.fit import core_mode_options
+    if core_mode is False or core_mode is None:
+        if core_options:
+            raise ValueError("core_options need core_mode given by a variant name")
+        return False
+    if core_mode is True:
+        if core_options:
+            raise ValueError("core_options need core_mode given by a variant name ('legacy' is what True means)")
+        return True
+    if not isinstance(core_mode, str):
+        raise ValueError(f"core_mode must be False, True or a variant name, got {core_mode!r}")
+    opts = dict(core_options or {})
+    if floor_edge != "sharp" and opts.get("edge", floor_edge) != floor_edge:
+        raise ValueError(f"floor_edge {floor_edge!r} contradicts the core mode option edge {opts['edge']!r}")
+    o = core_mode_options(core_mode, **opts)
+    return (core_mode, opts, o)
 
 
 def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_settings, beam_time_axis,
@@ -2358,11 +2386,19 @@ def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_se
                             reference_points=None, initial_profiles=(xj, jj, pg))
     fwd = ForwardSettings(vsc=dict(K["vsc"]), order=K["order"])
     model_settings = None if npts is None else CurrentModelSettings(profile_points=npts)
-    if core_mode:
+    if core_mode is True:
         # the NON-DEFAULT core mode (kinetic.fit.CORE_MODE): settings mapped here, recorded
         from OpenFUSIONToolkit.TokaMaker.kinetic.fit import CORE_MODE, core_mode_settings
         fit_settings, model_settings = core_mode_settings(fit_settings, model_settings)
         rec["core_mode"] = dict(CORE_MODE)
+    elif core_mode:
+        # a NAMED core-mode variant (kinetic.fit.CORE_MODE_VARIANTS) with its overrides: settings mapped here, recorded
+        from OpenFUSIONToolkit.TokaMaker.kinetic.fit import CORE_MODE_VARIANTS, core_mode_settings
+        variant, opts, resolved = core_mode
+        fit_settings, model_settings = core_mode_settings(fit_settings, model_settings, variant, **opts)
+        rec["core_mode"] = dict(variant=variant, overrides=dict(opts), options=dict(resolved),
+                                variant_options=dict(CORE_MODE_VARIANTS[variant]), free_added=["a_core"],
+                                note="NON-DEFAULT core mode variant; not approved as a default")
     fopt = {k: v for k, v in (floor_options or {}).items() if v != CurrentModelSettings.__dataclass_fields__[k].default}
     if fopt:
         # NON-DEFAULT options of the q floor (kinetic.current_model.CurrentModelSettings), recorded

@@ -3,8 +3,9 @@
 #
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
-"""Options of the OPTIONAL core term ``a_core``: the two-sided amplitude (``FitSettings.core_bounds``) and the lobe
-radius tied to the q floor's inversion radius (``CurrentModelSettings.core_radius``), on the analytic geometry of ``test_TokaMaker_kinetic_q_floor_continuous`` and the
+"""Options of the OPTIONAL core term ``a_core``: the two-sided amplitude (``FitSettings.core_bounds``), the lobe
+radius tied to the q floor's inversion radius (``CurrentModelSettings.core_radius``) and the named core-mode variants
+(``fit.core_mode_settings``), on the analytic geometry of ``test_TokaMaker_kinetic_q_floor_continuous`` and the
 mocked linear forward model of ``test_TokaMaker_kinetic_fit_unit``."""
 import numpy as np
 import pytest
@@ -124,3 +125,45 @@ def test_negative_amplitude_hollows_the_core_with_zero_net_current():
                                rtol=0, atol=1e-12 * np.max(np.abs(pos["profiles_rho"]["jdotb_core_term"])))
     assert neg["profiles_rho"]["jdotb"][0] < zero["profiles_rho"]["jdotb"][0] < pos["profiles_rho"]["jdotb"][0]
     assert neg["q_model"]["q"][0] > zero["q_model"]["q"][0] > pos["q_model"]["q"][0]
+
+
+# ------------------------------------------------------------------ the named variants
+def test_core_mode_without_a_variant_is_unchanged():
+    fs, ms = FIT.core_mode_settings()
+    assert fs.bound_handling == "active_set" and fs.free == FREE_CORE and fs.core_bounds == "positive"
+    assert ms.floor_mixing == "tapered" and ms.floor_edge == "sharp" and ms.core_radius == "fixed"
+    fl, ml = FIT.core_mode_settings(variant="legacy")
+    assert fl.as_dict() == fs.as_dict() and ml.as_dict() == ms.as_dict()
+
+
+def test_clean_variant_and_overrides():
+    fs, ms = FIT.core_mode_settings(variant="clean")
+    assert fs.bound_handling == "none" and fs.core_bounds == "two_sided" and "a_core" in fs.free
+    assert ms.floor_mixing == "none" and ms.floor_edge == "sharp" and ms.core_radius == "fixed"
+    fs, ms = FIT.core_mode_settings(variant="clean", radius="floor", mixing="tapered", edge="smooth")
+    assert ms.core_radius == "floor" and ms.floor_mixing == "tapered" and ms.floor_edge == "smooth"
+    assert fs.bound_handling == "none" and fs.core_bounds == "two_sided"
+    fs, _ = FIT.core_mode_settings(variant="clean", bound_handling="active_set")
+    assert fs.bound_handling == "active_set" and fs.core_bounds == "two_sided"
+    fs, ms = FIT.core_mode_settings(variant="legacy", bounds="two_sided", mixing="complete")
+    assert fs.core_bounds == "two_sided" and fs.bound_handling == "active_set" and ms.floor_mixing == "complete"
+    assert FIT.core_mode_options("clean") == FIT.CORE_MODE_VARIANTS["clean"]
+    assert FIT.FitSettings().bound_handling == "none" and CM.CurrentModelSettings().core_radius == "fixed"
+
+
+@pytest.mark.parametrize("variant, opts, match", [
+    ("tidy", {}, "variant"),
+    ("clean", dict(width=0.3), "unknown"),
+    ("clean", dict(radius="wide"), "radius"),
+    ("clean", dict(bounds="positive"), "active_set"),
+    ("legacy", dict(bound_handling="none"), "active_set"),
+])
+def test_variant_refusals(variant, opts, match):
+    with pytest.raises(ValueError, match=match):
+        FIT.core_mode_settings(variant=variant, **opts)
+
+
+def test_radius_floor_refused_without_the_floor():
+    with pytest.raises(ValueError, match="q_floor"):
+        FIT.core_mode_settings(model_settings=CM.CurrentModelSettings(core_relaxation="none"), variant="clean",
+                               radius="floor")

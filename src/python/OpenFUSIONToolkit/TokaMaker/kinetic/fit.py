@@ -302,6 +302,7 @@ from . import current_model as _cm
 from . import orientation as _ori
 from . import placement as _pl
 from . import pressure as _pressure
+from . import sawtooth as _saw
 from . import solver_rows as _rows
 from . import speed as _speed
 from .score import chi2_under_sigma_convention, flux_offset_record, score
@@ -3420,22 +3421,67 @@ def _bounds_record(rec, names, theta, lo, hi, settings, center, J, model, cov, s
 
 
 #: The NON-DEFAULT "core mode" (:func:`core_mode_settings`): one name for three options used together.  Not a default;
-#: its bound handling changes the stopping criterion and its constants are hand-set (module docstring).
+#: its bound handling changes the stopping criterion and its constants are hand-set (module docstring).  This is the
+#: "legacy" variant (:data:`CORE_MODE_VARIANTS`) and what ``core_mode=True`` of the front end means.
 CORE_MODE = dict(bound_handling="active_set", free_added=("a_core",), floor_mixing="tapered",
                  note="core mode: bound_handling 'active_set' (free-set stopping tests), the core term a_core free "
                       "(hand-set constants), the tapered mixing of the non-inductive current in the q floor's region "
                       "(current_model.CurrentModelSettings.floor_mixing); not approved as a default")
 
+#: The options of a core-mode variant and their values (:func:`core_mode_settings`): ``bounds`` (the core term's
+#: bounds, :attr:`FitSettings.core_bounds`), ``bound_handling`` (:attr:`FitSettings.bound_handling`), ``radius`` (the
+#: core term's radius, ``current_model.CurrentModelSettings.core_radius``), ``mixing`` (the q floor's mixing,
+#: ``floor_mixing``) and ``edge`` (the q floor's edge, ``floor_edge``).
+CORE_MODE_OPTIONS = dict(bounds=CORE_BOUNDS, bound_handling=BOUND_HANDLINGS, radius=_cm.CORE_RADII,
+                         mixing=_saw.FLOOR_MIXINGS, edge=_saw.FLOOR_EDGES)
+#: The named variants of the core mode (NON-DEFAULT; none approved).  ``"legacy"``: :data:`CORE_MODE` (the positive
+#: core amplitude under the active set, the tapered mixing, the fixed radius, the sharp edge).  ``"clean"``: one fitted
+#: two-sided core amplitude with its Gaussian prior, the default stopping tests and covariance (bound handling
+#: "none"), no mixing, the fixed radius, the sharp edge.
+CORE_MODE_VARIANTS = {
+    "legacy": dict(bounds="positive", bound_handling="active_set", radius="fixed", mixing="tapered", edge="sharp"),
+    "clean": dict(bounds="two_sided", bound_handling="none", radius="fixed", mixing="none", edge="sharp"),
+}
 
-def core_mode_settings(fit_settings=None, model_settings=None):
-    """The fit and model settings of the core mode (:data:`CORE_MODE`): ``fit_settings`` (None: the defaults) with
-    ``bound_handling="active_set"`` and ``a_core`` added to ``free``, and ``model_settings`` (None: the defaults) with
-    ``floor_mixing="tapered"``; everything else as given.  Returns ``(fit_settings, model_settings)``."""
+
+def core_mode_options(variant="legacy", **options):
+    """The resolved options of a core-mode variant (:data:`CORE_MODE_VARIANTS`) with keyword overrides
+    (:data:`CORE_MODE_OPTIONS`).  Refuses an unknown variant, option or value and the combinations without meaning:
+    ``bounds="positive"`` with ``bound_handling="none"`` (the amplitude starts on its lower bound, for which the
+    default fit has no rule).  The radius "floor" with ``core_relaxation="none"`` is refused by the model settings."""
+    if variant not in CORE_MODE_VARIANTS:
+        raise ValueError(f"core mode variant must be one of {tuple(CORE_MODE_VARIANTS)}, got {variant!r}")
+    bad = sorted(k for k in options if k not in CORE_MODE_OPTIONS)
+    if bad:
+        raise ValueError(f"unknown core mode option(s) {bad}; the options are {tuple(CORE_MODE_OPTIONS)}")
+    out = dict(CORE_MODE_VARIANTS[variant])
+    for k, v in options.items():
+        if v not in CORE_MODE_OPTIONS[k]:
+            raise ValueError(f"core mode option {k!r} must be one of {CORE_MODE_OPTIONS[k]}, got {v!r}")
+        out[k] = v
+    if out["bounds"] == "positive" and out["bound_handling"] != "active_set":
+        raise ValueError("core mode: bounds 'positive' start the core amplitude on its lower bound; it needs "
+                         "bound_handling 'active_set' (or bounds 'two_sided')")
+    return out
+
+
+def core_mode_settings(fit_settings=None, model_settings=None, variant=None, **options):
+    """The fit and model settings of the core mode.  ``variant`` None (and no options): :data:`CORE_MODE` exactly as
+    before the variants existed -- ``fit_settings`` (None: the defaults) with ``bound_handling="active_set"`` and
+    ``a_core`` added to ``free``, ``model_settings`` (None: the defaults) with ``floor_mixing="tapered"``, everything
+    else as given.  ``variant`` a name of :data:`CORE_MODE_VARIANTS` (with keyword overrides,
+    :func:`core_mode_options`): ``a_core`` added to ``free`` and every option of the variant set (bounds, bound
+    handling, radius, mixing, edge).  Returns ``(fit_settings, model_settings)``."""
     fs = fit_settings if fit_settings is not None else FitSettings()
     free = tuple(fs.free) + tuple(n for n in CORE_MODE["free_added"] if n not in tuple(fs.free))
-    fs = replace(fs, bound_handling=CORE_MODE["bound_handling"], free=free)
     ms = model_settings if model_settings is not None else _cm.CurrentModelSettings()
-    ms = replace(ms, floor_mixing=CORE_MODE["floor_mixing"])
+    if variant is None and not options:
+        fs = replace(fs, bound_handling=CORE_MODE["bound_handling"], free=free)
+        ms = replace(ms, floor_mixing=CORE_MODE["floor_mixing"])
+        return fs, ms
+    o = core_mode_options("legacy" if variant is None else variant, **options)
+    fs = replace(fs, bound_handling=o["bound_handling"], core_bounds=o["bounds"], free=free)
+    ms = replace(ms, floor_mixing=o["mixing"], floor_edge=o["edge"], core_radius=o["radius"])
     return fs, ms
 
 

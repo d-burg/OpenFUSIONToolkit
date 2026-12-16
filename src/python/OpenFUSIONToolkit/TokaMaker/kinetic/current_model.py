@@ -151,7 +151,9 @@ vanish identically on the magnetic axis.  Every fit records what its corrections
 OPTIONAL core term (:func:`core_term_shape`, parameter ``a_core``; absent unless given -- a fit frees it only when
 ``a_core`` is named in ``fit.FitSettings.free``; with ``fit.FitSettings.core_bounds`` "positive" that needs
 ``bound_handling="active_set"``, with "two_sided" it has no bounds): the axis lobe
-``B_{0,4}(v) = (1 - v)^4``, ``v = (rho_tor,norm / rho_c)^2`` clipped to [0, 1] (``rho_c`` = :data:`CORE_TERM_RHO_C`),
+``B_{0,4}(v) = (1 - v)^4``, ``v = (rho_tor,norm / rho_c)^2`` clipped to [0, 1] (``rho_c`` = :data:`CORE_TERM_RHO_C`, or
+with :attr:`CurrentModelSettings.core_radius` "floor" the q floor's inversion radius of the same assembly,
+:data:`CORE_RADIUS_RULE`),
 minus the return shape ``(1 - rho_tor,norm^2)^2`` over the whole plasma, each normalized to ``|Ip|`` on the diffusion
 cells and the outer layer (the quadrature of the corrections): zero net current; ``a_core`` is the fraction of ``|Ip|``
 in the axis lobe (a > 0 peaks the core current and lowers q0; a < 0 hollows it and raises q0: the shape is the same,
@@ -281,6 +283,17 @@ CORE_TERM_SHAPE = ("|Ip| B_{0,4}(v)/I0 - |Ip| (1 - rho^2)^2/I_w, v = (rho_tor,no
                    "rho_tor,norm; I0, I_w the unit shapes' currents on the diffusion cells and the outer layer; zero "
                    "net current, the return spread over the whole plasma; amplitude a_core = fraction of |Ip| in the "
                    "axis lobe; given to the solver as an exact function (no table)")
+#: How the core term's radius rho_c is chosen (:attr:`CurrentModelSettings.core_radius`): ``"fixed"`` (default,
+#: :data:`CORE_TERM_RHO_C`) or ``"floor"`` (the q floor's inversion radius of the same assembly, :data:`CORE_RADIUS_RULE`).
+CORE_RADII = ("fixed", "floor")
+#: The rule of ``core_radius="floor"`` (recorded with the term).
+CORE_RADIUS_RULE = (
+    "rho_c = the q floor's flattening (inversion) radius rho_inv of the same assembly, in rho_tor,norm: the floor is "
+    "decided on the model state without corrections and without the core term, so rho_inv does not depend on a_core "
+    "and the term stays affine in a_core; the lobe basis is rebuilt at every assembly (it moves with the center's "
+    "other parameters and geometry); where the floor does not act (no region from the axis: q above the floor, or "
+    "the off-axis branch) there is no inversion radius and the core term is absent (zero source; a_core then rests "
+    "on its prior)")
 #: rho_tor,norm inside which the corrections' change of the enclosed current is reported
 #: (:func:`correction_core_effect`).
 CORRECTION_CORE_RHO = 0.3
@@ -485,6 +498,10 @@ class CurrentModelSettings:
     # OPTIONAL smooth edge of the floor's conductivity cap (sawtooth.FLOOR_EDGES, eq. F3): "sharp" (default) or
     # "smooth"; needs core_relaxation "q_floor"; left out of as_dict when "sharp"
     floor_edge: str = "sharp"
+    # OPTIONAL radius of the core term's axis lobe (CORE_RADII): "fixed" (default, CORE_TERM_RHO_C) or "floor" (the q
+    # floor's inversion radius of the same assembly, CORE_RADIUS_RULE; needs core_relaxation "q_floor"); used only when
+    # a_core is given; left out of as_dict when "fixed"
+    core_radius: str = "fixed"
     corr_prior_flag_level: float = CORRECTION_PRIOR_FLAG_LEVEL   # diagnostic flag level of the corrections' prior
     #                                                              chi^2 (correction_prior_record; steers nothing)
     profile_points: Optional[int] = None  # one point count N for the grids of PROFILE_POINT_GRIDS (None: each grid
@@ -511,6 +528,11 @@ class CurrentModelSettings:
             raise ValueError(f"floor_edge must be one of {_saw.FLOOR_EDGES}")
         if self.floor_edge != "sharp" and self.core_relaxation != "q_floor":
             raise ValueError("floor_edge is the edge of the q floor's cap: it needs core_relaxation 'q_floor'")
+        if self.core_radius not in CORE_RADII:
+            raise ValueError(f"core_radius must be one of {CORE_RADII}")
+        if self.core_radius == "floor" and self.core_relaxation != "q_floor":
+            raise ValueError("core_radius 'floor' is the q floor's inversion radius: it needs core_relaxation "
+                             "'q_floor'")
         qf = float(self.q_floor)
         if not (np.isfinite(qf) and qf > 0.0):
             raise ValueError("q_floor must be finite and > 0")
@@ -551,6 +573,8 @@ class CurrentModelSettings:
             d.pop("floor_mixing", None)          # likewise
         if d.get("floor_edge") == "sharp":
             d.pop("floor_edge", None)            # likewise
+        if d.get("core_radius") == "fixed":
+            d.pop("core_radius", None)           # likewise
         if self.knots is None:
             d["knots"] = dict(generated_per_pass=True, **self.knot_settings.as_dict())
         else:
@@ -1144,20 +1168,14 @@ def assemble(lag, kin, src, params, cfg, ip):
     jni_ge = jbs + jcd + jcorr
     a_core = core_amplitude(p)
     core_in = None
-    if a_core != 0.0:
-        # the OPTIONAL core term (core_term_inputs): to the solver as an exact function of its rho and exact values at
-        # the outer layer's samples, never through the table (jni_ge holds the other sources only)
-        core_in = core_term_inputs(lag, cfg, ipv, a_core)
-        has_corr = True
-        corr_shapes.append(dict(core_term=True, lobes=[CORE_TERM_LOBE], rho_c=core_in["rho_c"],
-                                positive_peak_rho_tor=0.0, shape=CORE_TERM_SHAPE, amplitude_fraction_of_ip=a_core,
-                                solver_input="exact function of the domain's rho and of the outer layer's rho"))
     rf = CurrentState.uniform_faces(cfg.n_cells)
     s_ramp = ramp_rate(p)
     ramp = pre_floor = None
-    if s_ramp is not None:
-        # the OPTIONAL ramp-up term (ramp_term): made from the MODEL's steady state (bootstrap + driven current, with
-        # the q floor where it acts), then given to the solver among the corrections' sources (after the floor)
+    radius_floor = a_core != 0.0 and cfg.core_radius == "floor"
+    if s_ramp is not None or radius_floor:
+        # the MODEL's steady state (bootstrap + driven current, with the q floor where it acts) made first: the
+        # OPTIONAL ramp-up term (ramp_term) is made from it, then given to the solver among the corrections' sources
+        # (after the floor); the OPTIONAL core term with core_radius "floor" takes its radius from the floor's region
         sol_m = build_solver(lag, jbs + jcd, ipv)
         st_m = sol_m.steady_state(rf)
         if cfg.core_relaxation == "q_floor":
@@ -1165,9 +1183,25 @@ def assemble(lag, kin, src, params, cfg, ip):
                                                                         mixing=cfg.floor_mixing,
                                                                         **_floor_edge_kw(cfg))
             pre_floor = (sol_m, st_m, st_f, floor_rec, sol_f_used)
-            ramp = ramp_term(sol_f_used, st_f, rf, s_ramp, lag, cfg, ipv)
-        else:
+            if s_ramp is not None:
+                ramp = ramp_term(sol_f_used, st_f, rf, s_ramp, lag, cfg, ipv)
+        elif s_ramp is not None:
             ramp = ramp_term(sol_m, st_m, rf, s_ramp, lag, cfg, ipv)
+    rho_c_use = CORE_TERM_RHO_C
+    if radius_floor:
+        # core_radius "floor" (CORE_RADIUS_RULE): the inversion radius of this assembly's floor, in rho_tor,norm
+        fr_ = pre_floor[3]
+        rho_c_use = (float(fr_["rho_floor"]) * float(rmap.rho_edge)
+                     if fr_.get("acted") and fr_.get("rho_floor") is not None and float(fr_["rho_floor"]) > 0.0
+                     else None)
+    if a_core != 0.0 and rho_c_use is not None:
+        # the OPTIONAL core term (core_term_inputs): to the solver as an exact function of its rho and exact values at
+        # the outer layer's samples, never through the table (jni_ge holds the other sources only)
+        core_in = core_term_inputs(lag, cfg, ipv, a_core, rho_c_use)
+        has_corr = True
+        corr_shapes.append(dict(core_term=True, lobes=[CORE_TERM_LOBE], rho_c=core_in["rho_c"],
+                                positive_peak_rho_tor=0.0, shape=CORE_TERM_SHAPE, amplitude_fraction_of_ip=a_core,
+                                solver_input="exact function of the domain's rho and of the outer layer's rho"))
     ramp_fn = None if ramp is None else ramp["fn"]
     core_fn = None if core_in is None else core_in["fn"]
     if ramp_fn is not None or core_fn is not None:
@@ -1327,10 +1361,17 @@ def assemble(lag, kin, src, params, cfg, ip):
         out["physics_grid"] = lag["physics_grid"]
     if "a_core" in p:
         # the OPTIONAL core term's record (present whenever a_core is given, 0 included)
-        out["core_term"] = dict(a_core=a_core, rho_c=CORE_TERM_RHO_C, shape=CORE_TERM_SHAPE,
+        out["core_term"] = dict(a_core=a_core, rho_c=(core_in["rho_c"] if core_in is not None else
+                                                      (None if cfg.core_radius == "floor" else CORE_TERM_RHO_C)),
+                                shape=CORE_TERM_SHAPE,
                                 coefficients=(None if core_in is None else list(core_in["coefficients"])),
                                 current_in_lobe_A=a_core * ipv, net_current_A=cur.get("core_term"),
                                 solver_input="exact function of the domain's rho and of the outer layer's rho")
+        if cfg.core_radius != "fixed":
+            out["core_term"].update(core_radius=cfg.core_radius, core_radius_rule=CORE_RADIUS_RULE)
+            if radius_floor and core_in is None:
+                out["core_term"]["absent_reason"] = ("the q floor did not act from the axis: no inversion radius, the "
+                                                     "core term is absent")
     if ramp is not None:
         # the OPTIONAL ramp-up term's record (present whenever s_ramp is given, 0 included)
         out["ramp"] = ramp["record"]
@@ -1649,15 +1690,17 @@ def correction_core_effect(lag, asm, asm0, cfg, prior_sigmas, how, core_prior_si
         a = core_amplitude(pf)
         s = core_prior_sigma
         ratio = (abs(a) / float(s)) if (s is not None and float(s) > 0) else None
-        corr.append(dict(core_term=True, lobes=[CORE_TERM_LOBE], rho_c=CORE_TERM_RHO_C, positive_peak_rho=0.0,
+        rc_core = (asm.get("core_term") or {}).get("rho_c", CORE_TERM_RHO_C)
+        corr.append(dict(core_term=True, lobes=[CORE_TERM_LOBE], rho_c=rc_core, positive_peak_rho=0.0,
                          amplitude_fraction_of_ip=a, prior_sigma=None if s is None else float(s),
                          ratio_to_prior_sigma=ratio))
         if ratio is not None and ratio > 1.0:
-            flags.append(f"core term (axis lobe inside rho {CORE_TERM_RHO_C:.2f}): amplitude {a:+.4f} of Ip is "
+            flags.append(f"core term (axis lobe inside rho {(rc_core if rc_core is not None else float('nan')):.2f}): "
+                         f"amplitude {a:+.4f} of Ip is "
                          f"{ratio:.2f} prior sigmas")
         prior_amps.append(a)
         prior_sig.append(s)
-        basis_core = dict(shape=CORE_TERM_SHAPE, rho_c=CORE_TERM_RHO_C, zero_net_current=True,
+        basis_core = dict(shape=CORE_TERM_SHAPE, rho_c=rc_core, zero_net_current=True,
                           amplitude_normalization="fraction_of_ip_in_the_axis_lobe")
     d_axis = (jb1 - jb0) / jb0 if jb0 != 0.0 else float("nan")
     if not abs(d_axis) <= CORRECTION_AXIS_REPORT_LEVEL:

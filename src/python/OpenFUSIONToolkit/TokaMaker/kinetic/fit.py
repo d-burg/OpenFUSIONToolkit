@@ -51,9 +51,9 @@ name               meaning                                     default prior / b
 ``ip_rel``         plasma-current target relative to the       no prior row (its datum is the Ip
                    measured Ip: target = Ip_meas (1 + ip_rel)  measurement row); +-0.2
 ``a_core``         OPTIONAL core term: fraction of |Ip| in     N(0, 0.010); bounds 0..0.20 ("positive"), or
-                   the axis lobe inside rho_c 0.30, returned   none ("two_sided").  Not free by default;
-                   over the whole plasma                       "positive" only with bound_handling
-                                                               "active_set" (hand-set values, not approved)
+                   the axis lobe inside rho_c 0.30 (or the     none ("two_sided").  Not free by default;
+                   floor's inversion radius), returned over    "positive" only with bound_handling
+                   the whole plasma                            "active_set" (hand-set values, not approved)
 =================  ==========================================  ======================================
 
 The OPTIONAL core term (:func:`.current_model.core_term_shape`; ``a_core`` named in ``free``): its prior, bounds, first
@@ -2569,18 +2569,23 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
             jc = names.index("a_core")
             bp = ((rec.get("bounds") or {}).get("parameters") or {}).get("a_core") or {}
             two_sided = settings.core_bounds == "two_sided"
+            asm_ct = ((center["res"].assembly.get("core_term") if center is not None and getattr(
+                center.get("res"), "assembly", None) is not None else None) or {})
             rec["core_term"] = dict(
                 a_core=float(th_b[jc]), sigma=(float(sig[jc]) if np.isfinite(sig[jc]) else None),
                 prior=list(model.spec("a_core", settings)["prior"]),
                 bounds=(None if two_sided else [float(lo[jc]), float(hi[jc])]),
                 at_bound=bp.get("at_bound"), pinned=bp.get("pinned"),
-                rho_c=_cm.CORE_TERM_RHO_C,
+                rho_c=asm_ct.get("rho_c", _cm.CORE_TERM_RHO_C) if asm_ct else _cm.CORE_TERM_RHO_C,
                 step0=model.spec("a_core", settings)["step0"], max_step=float(cap[jc]), shape=_cm.CORE_TERM_SHAPE,
                 note="sigma None when pinned on a bound (one-sided posterior; record['bounds']); prior, bounds, step "
                      "and rho_c are hand-set and not approved")
             if two_sided:
                 rec["core_term"].update(core_bounds="two_sided", covariance=(
                     "no bounds: the Gaussian prior alone; sigma is the Laplace sigma of the default covariance"))
+            if asm_ct.get("core_radius"):
+                rec["core_term"].update(core_radius=asm_ct["core_radius"], core_radius_rule=asm_ct.get(
+                    "core_radius_rule"))
         par = model.to_params(center["theta"] if center is not None else th, names, base)
         if rec.get("ramp") is not None and rec["ramp"].get("choice") != "off":
             # the ramp-up term at the returned center (a record)

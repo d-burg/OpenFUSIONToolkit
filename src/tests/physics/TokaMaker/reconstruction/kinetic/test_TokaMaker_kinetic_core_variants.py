@@ -3,7 +3,8 @@
 #
 # SPDX-License-Identifier: LGPL-3.0-only
 #------------------------------------------------------------------------------
-"""Options of the OPTIONAL core term ``a_core``: the two-sided amplitude (``FitSettings.core_bounds``), on the analytic geometry of ``test_TokaMaker_kinetic_q_floor_continuous`` and the
+"""Options of the OPTIONAL core term ``a_core``: the two-sided amplitude (``FitSettings.core_bounds``) and the lobe
+radius tied to the q floor's inversion radius (``CurrentModelSettings.core_radius``), on the analytic geometry of ``test_TokaMaker_kinetic_q_floor_continuous`` and the
 mocked linear forward model of ``test_TokaMaker_kinetic_fit_unit``."""
 import numpy as np
 import pytest
@@ -70,9 +71,50 @@ def test_two_sided_fit_uses_the_default_covariance(monkeypatch):
     assert out.theta[0] == pytest.approx(ref.theta[0], rel=1e-9, abs=1e-12)
 
 
+# ------------------------------------------------------------------ the lobe radius
+def test_core_radius_setting_values_and_refusals():
+    assert CM.CurrentModelSettings().core_radius == "fixed" and "core_radius" not in CM.CurrentModelSettings().as_dict()
+    assert CM.CurrentModelSettings(core_radius="floor").as_dict()["core_radius"] == "floor"
+    with pytest.raises(ValueError, match="core_radius"):
+        CM.CurrentModelSettings(core_radius="wide")
+    with pytest.raises(ValueError, match="q_floor"):
+        CM.CurrentModelSettings(core_radius="floor", core_relaxation="none")
+
+
 def _asm(params, **kw):
     lag, kin, src = LR._fixture_inputs()
     return CM.assemble(lag, kin, src, params, CM.CurrentModelSettings(r0=GEO.R0, **kw), IP_MET)
+
+
+def test_floor_radius_is_the_inversion_radius_of_the_same_assembly():
+    asm = _asm(dict(a_core=0.02), core_radius="floor")
+    core, ct = asm["core"], asm["core_term"]
+    assert core["acted"] and core["rho_floor"] > 0.0
+    assert ct["rho_c"] == pytest.approx(core["rho_floor"], rel=1e-14)          # both in rho_tor,norm
+    assert ct["core_radius"] == "floor" and ct["core_radius_rule"] == CM.CORE_RADIUS_RULE
+    assert abs(asm["currents_A"]["core_term"]) < 1e-8 * IP_MET                  # zero net current
+    term = [c for c in asm["corrections"] if c.get("core_term")]
+    assert term and term[0]["rho_c"] == ct["rho_c"]
+    # the floor is decided without the core term: the same radius at any amplitude, and the term affine in it
+    asm2 = _asm(dict(a_core=0.04), core_radius="floor")
+    assert asm2["core"]["rho_floor"] == core["rho_floor"] and asm2["core_term"]["rho_c"] == ct["rho_c"]
+    np.testing.assert_allclose(asm2["profiles_rho"]["jdotb_core_term"], 2.0 * asm["profiles_rho"]["jdotb_core_term"],
+                               rtol=1e-12, atol=1e-9 * np.max(np.abs(asm["profiles_rho"]["jdotb_core_term"])))
+    # the fixed radius is the hand-set one
+    fx = _asm(dict(a_core=0.02))
+    assert fx["core_term"]["rho_c"] == CM.CORE_TERM_RHO_C and "core_radius" not in fx["core_term"]
+    assert fx["core"]["rho_floor"] == core["rho_floor"]
+
+
+def test_floor_radius_without_an_acting_floor_leaves_the_term_absent():
+    lag, kin, src = LR._fixture_inputs()
+    cfg = CM.CurrentModelSettings(r0=GEO.R0, core_radius="floor", q_floor=0.05)
+    base = CM.assemble(lag, kin, src, dict(a_core=0.0), cfg, IP_MET)
+    asm = CM.assemble(lag, kin, src, dict(a_core=0.02), cfg, IP_MET)
+    assert not asm["core"]["acted"]
+    assert asm["core_term"]["rho_c"] is None and "absent_reason" in asm["core_term"]
+    assert asm["currents_A"]["core_term"] == 0.0
+    np.testing.assert_array_equal(asm["jphi"], base["jphi"])
 
 
 def test_negative_amplitude_hollows_the_core_with_zero_net_current():

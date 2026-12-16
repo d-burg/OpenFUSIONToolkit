@@ -3381,6 +3381,26 @@ def _bounds_record(rec, names, theta, lo, hi, settings, center, J, model, cov, s
     return cov, sig, chi
 
 
+#: The NON-DEFAULT "core mode" (:func:`core_mode_settings`): one name for three options used together.  Not a default;
+#: its bound handling changes the stopping criterion and its constants are hand-set (module docstring).
+CORE_MODE = dict(bound_handling="active_set", free_added=("a_core",), floor_mixing="tapered",
+                 note="core mode: bound_handling 'active_set' (free-set stopping tests), the core term a_core free "
+                      "(hand-set constants), the tapered mixing of the non-inductive current in the q floor's region "
+                      "(current_model.CurrentModelSettings.floor_mixing); not approved as a default")
+
+
+def core_mode_settings(fit_settings=None, model_settings=None):
+    """The fit and model settings of the core mode (:data:`CORE_MODE`): ``fit_settings`` (None: the defaults) with
+    ``bound_handling="active_set"`` and ``a_core`` added to ``free``, and ``model_settings`` (None: the defaults) with
+    ``floor_mixing="tapered"``; everything else as given.  Returns ``(fit_settings, model_settings)``."""
+    fs = fit_settings if fit_settings is not None else FitSettings()
+    free = tuple(fs.free) + tuple(n for n in CORE_MODE["free_added"] if n not in tuple(fs.free))
+    fs = replace(fs, bound_handling=CORE_MODE["bound_handling"], free=free)
+    ms = model_settings if model_settings is not None else _cm.CurrentModelSettings()
+    ms = replace(ms, floor_mixing=CORE_MODE["floor_mixing"])
+    return fs, ms
+
+
 def _ip_parameter(names, groups, ms, settings):
     """Add ``ip_rel`` to the parameter list when the Ip target is fitted (``settings.ip_target``); returns the
     record of what was done.  The parameter has no prior row: its datum is the Ip measurement row of the fit

@@ -474,6 +474,10 @@ class CurrentModelSettings:
     anderson_depth: int = 3
     core_relaxation: str = "q_floor"         # CORE_RELAXATIONS: the core treatment (module docstring)
     q_floor: float = _saw.DEFAULT_Q_FLOOR    # floor of the "q_floor" treatment (FUSE ActorQED qmin_desired default)
+    # OPTIONAL mixing of the model's non-inductive current in the floor's region (sawtooth module docstring, eq. F2;
+    # sawtooth.FLOOR_MIXINGS): "none" (default, the floor through the resistivity alone), "tapered" or "complete";
+    # needs core_relaxation "q_floor"; left out of as_dict when "none"
+    floor_mixing: str = "none"
     corr_prior_flag_level: float = CORRECTION_PRIOR_FLAG_LEVEL   # diagnostic flag level of the corrections' prior
     #                                                              chi^2 (correction_prior_record; steers nothing)
     profile_points: Optional[int] = None  # one point count N for the grids of PROFILE_POINT_GRIDS (None: each grid
@@ -492,6 +496,10 @@ class CurrentModelSettings:
                                  f"got {self.r0!r}")
         if self.core_relaxation not in CORE_RELAXATIONS:
             raise ValueError(f"core_relaxation must be one of {CORE_RELAXATIONS}")
+        if self.floor_mixing not in _saw.FLOOR_MIXINGS:
+            raise ValueError(f"floor_mixing must be one of {_saw.FLOOR_MIXINGS}")
+        if self.floor_mixing != "none" and self.core_relaxation != "q_floor":
+            raise ValueError("floor_mixing acts in the q floor's region: it needs core_relaxation 'q_floor'")
         qf = float(self.q_floor)
         if not (np.isfinite(qf) and qf > 0.0):
             raise ValueError("q_floor must be finite and > 0")
@@ -528,6 +536,8 @@ class CurrentModelSettings:
         d = asdict(self)
         if d.get("profile_points") is None:
             d.pop("profile_points", None)        # the default leaves records as they were before the setting existed
+        if d.get("floor_mixing") == "none":
+            d.pop("floor_mixing", None)          # likewise
         if self.knots is None:
             d["knots"] = dict(generated_per_pass=True, **self.knot_settings.as_dict())
         else:
@@ -1138,7 +1148,8 @@ def assemble(lag, kin, src, params, cfg, ip):
         sol_m = build_solver(lag, jbs + jcd, ipv)
         st_m = sol_m.steady_state(rf)
         if cfg.core_relaxation == "q_floor":
-            st_f, floor_rec, sol_f_used = _saw.resistive_floor_steady(sol_m, rf, cfg.q_floor)
+            st_f, floor_rec, sol_f_used = _saw.resistive_floor_steady(sol_m, rf, cfg.q_floor,
+                                                                        mixing=cfg.floor_mixing)
             pre_floor = (sol_m, st_m, st_f, floor_rec, sol_f_used)
             ramp = ramp_term(sol_f_used, st_f, rf, s_ramp, lag, cfg, ipv)
         else:
@@ -1172,7 +1183,8 @@ def assemble(lag, kin, src, params, cfg, ip):
         else:
             sol_m = build_solver(lag, jbs + jcd, ipv)
             st_m = sol_m.steady_state(rf)
-            st_f, floor_rec, sol_f_used = _saw.resistive_floor_steady(sol_m, rf, cfg.q_floor)
+            st_f, floor_rec, sol_f_used = _saw.resistive_floor_steady(sol_m, rf, cfg.q_floor,
+                                                                        mixing=cfg.floor_mixing)
         state = st_f
         if has_corr:
             st_c = sol.steady_state(rf)
@@ -1183,6 +1195,10 @@ def assemble(lag, kin, src, params, cfg, ip):
         if sol_f_used.resistivity_modifier is not None:
             sol_prof = copy.copy(sol)
             sol_prof.resistivity_modifier = sol_f_used.resistivity_modifier
+            if cfg.floor_mixing != "none":
+                # the state carries the MODEL's mixed non-inductive current (sawtooth eq. F2) and the corrections',
+                # core term's and ramp-up term's own, unmixed
+                sol_prof.noninductive_modifier = sol_f_used.resistivity_modifier.added_mixing(sol_m.jni_fn)
         saw.update(mode="q floor, resistive (time-averaged state; the corrections added after the floor)")
     else:
         state = sol.steady_state(rf)
@@ -1257,6 +1273,12 @@ def assemble(lag, kin, src, params, cfg, ip):
                                 else np.zeros_like(xc))
     if ramp_fn is not None:
         parts_c["ramp"] = np.asarray(ramp["jdotb"], dtype=float)       # the ramp-up term, exact on the cells
+    mixing = getattr(sol_prof, "noninductive_modifier", None) is not None
+    if mixing:
+        # the change the floor's mixing (sawtooth eq. F2) made to the cells' source: exactly what the solver adds
+        # (its source with the mixing minus without it); the bootstrap and driven entries are the sources unmixed
+        parts_c["floor_mixing"] = (np.asarray(prof["jdotb_ni"], dtype=float)
+                                   - np.asarray(sol.jni_fn(state.time, prof["rho_cells"]), dtype=float))
     parts_c["ohmic"] = prof["jdotb"] - sum(parts_c.values())
     parts_l = dict(bootstrap=_interp(ge, jbs, lx), driven=_interp(ge, jcd, lx), correction=_interp(ge, jcorr, lx),
                    ohmic=sig_l * rate_layer * layer.fpol * layer.avg_inv_r2)
@@ -1265,6 +1287,8 @@ def assemble(lag, kin, src, params, cfg, ip):
                                 else np.zeros_like(lx))
     if ramp_fn is not None:
         parts_l["ramp"] = np.zeros_like(lx)                            # zero in the outer layer
+    if mixing:
+        parts_l["floor_mixing"] = np.zeros_like(lx)                    # the outer layer is never mixed
     cur = {kk: float(layer.fpol_lcfs * (np.sum(w * parts_c[kk]) + layer.integral(layer.source_density(parts_l[kk]))))
            for kk in parts_c}
     tot = sum(cur.values())
@@ -1330,6 +1354,15 @@ def core_record(floor_rec, cfg, q_model, rho_tor, rho_edge):
         if rec.get("q_floor") is not None:
             rec["q_min_model_minus_floor"] = float(q[j] - rec["q_floor"])
             rec["q_axis_model_minus_floor"] = float(q[0] - rec["q_floor"])
+        if rec.get("acted") and rec.get("q_floor") is not None:
+            # a record only (no gate): the region is decided on the plain MODEL state (bootstrap + driven, no
+            # corrections), so the floor (and the mixing) can act while the final, corrected state has no q at the
+            # floor anywhere
+            rec["corrected_state"] = dict(
+                q_min=float(q[j]), q_axis=float(q[0]), floor_mixing=getattr(cfg, "floor_mixing", "none"),
+                q_min_above_floor_while_acting=bool(q[j] > rec["q_floor"]),
+                note="record only: the floor acted (region from the model state without corrections) and this is the "
+                     "final corrected state's model q; nothing reads it")
     return rec
 
 

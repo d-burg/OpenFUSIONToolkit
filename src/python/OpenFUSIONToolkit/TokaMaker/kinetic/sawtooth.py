@@ -24,6 +24,26 @@ ohmic current then follows the (flat) resistivity instead of the peaked one, so 
 higher; the resistivity is continuous across the edges (its slope breaks), so ``<J.B>`` has no jump there, and Ip is
 untouched (the diffusion keeps its Ip condition).
 
+OPTIONAL mixing of the non-inductive current in the same region (``mixing``, :data:`FLOOR_MIXINGS`; ``"none"`` by
+default, the floor of (F1) alone, bit for bit):
+
+.. code-block:: text
+
+    <J_NI.B>_i -> (1 - w_i) <J_NI.B>_i + w_i jbar,   jbar = sum_i w_i W_i <J_NI.B>_i / sum_i w_i W_i         (F2)
+
+on the diffusion cells, ``W_i = V'_i h_i / (2 pi F_i^2)`` the cell's source weight (the diffusion's source is
+``s_c = W <J_NI.B>``), ``w_i`` the cell's mixing weight: ``"complete"`` the overlap of the cell with the region (1
+inside, 0 outside, the fraction for the cut cell: complete reconnection inside the region), ``"tapered"`` the cell
+average of ``u(rho) = (1 - (rho / rho_inv)^2)^2`` on ``[0, rho_inv]`` (1 on the axis, value and slope 0 at
+``rho_inv``; integrated exactly).  The tapered weight's shape HAS NO DERIVATION: it is a hand-chosen smooth weight
+(FUSE uses a flattening factor 0.5 and a smoothing width instead), a modeling choice like the complete one.  What (F2)
+conserves exactly (to round-off), with either weight: ``sum_i W_i <J_NI.B>_i``, the non-inductive part of ``I/F`` at the
+region's edge, so the enclosed non-inductive current there; cells with ``w = 0`` keep their values bit for bit, so
+nothing outside the region changes.  Only the MODEL's non-inductive current (bootstrap and driven) is mixed, never
+the fit's current corrections, core term or ramp-up term.  The region is decided with the mixing in the floor's
+steady states (the region search below).  With mixing, q0 sits closer to the floor partly BY CONSTRUCTION: q0 is no
+evidence for the mixing.
+
 What FUSE does, and what this module takes from it.  FUSE's sawtooth treatment is TWO steps that its compound
 actors (``ActorStationaryPlasma``, ``ActorDynamicPlasma``) run together: (1) its current-diffusion actor
 (``ActorQED``, ``src/actors/current/qed_actor.jl``, parameter ``qmin_desired``, default 1.0) flattens the
@@ -32,12 +52,13 @@ RESISTIVITY inside the inversion radius as in (F1) (``QED.eta_JBni_sawteeth`` in
 a ``sawteeth`` source that FLATTENS THE NON-INDUCTIVE CURRENT inside the same radius (its parameters: the
 flattening factor ``flat_factor``, default 0.5; a smoothing width ``min(rho/4, 0.05)``; ``period``, infinite by
 default), and ``ActorQED`` reads that source back as part of the non-inductive current.  (FUSE and QED.jl are public,
-ProjectTorreyPines on GitHub; the rule is re-implemented here, no code is taken from there.)  THIS MODULE IMPLEMENTS
-STEP (1), THE RESISTIVITY, ALONE; the non-inductive (mostly bootstrap) current is left as the sources give it.  What
-that implies for q: the bootstrap current inside the radius is usually hollow, so the total current dips toward the
-axis, q_min sits near the outer edge of the region (at the floor, where the floor is met) and the axis q0 lies ABOVE
-the floor; with FUSE's step (2) as well, q would be nearly flat at the floor inside the radius.  Read a q0 above the
-floor as a property of this one-step model, not as a measurement of the core.
+ProjectTorreyPines on GitHub; the rule is re-implemented here, no code is taken from there.)  BY DEFAULT THIS MODULE
+IMPLEMENTS STEP (1), THE RESISTIVITY, ALONE; the non-inductive (mostly bootstrap) current is left as the sources give
+it.  What that implies for q: the bootstrap current inside the radius is usually hollow, so the total current dips
+toward the axis, q_min sits near the outer edge of the region (at the floor, where the floor is met) and the axis q0
+lies ABOVE the floor; with a step (2) as well (the optional mixing (F2) above: complete, or tapered, where FUSE uses a
+flattening factor 0.5 and a smoothing width), q is flatter near the floor inside the radius.  Read a q0 above the
+floor as a property of the one-step model, not as a measurement of the core.
 
 The flattening region is decided by the MODEL's q, never by classifying data: the q of the steady state of the
 model sources WITHOUT the floor (:func:`floor_region`; the face q of :func:`face_q`, the axis value extrapolated):
@@ -59,7 +80,8 @@ model sources WITHOUT the floor (:func:`floor_region`; the face q of :func:`face
 Limitations (recorded, not hidden): (i) in case (a), where the current that holds q below the floor off axis is
 largely non-inductive (a strong off-axis source), the region must still reach past that minimum and q0 rises far
 above the floor by the mechanism of (b); the record shows it (``q_axis_after``, ``eta_ratio_inv_to_axis``).  FUSE's
-second step (the non-inductive flattening, not implemented here) is what keeps such a core near the floor there.
+second step (the non-inductive flattening; here the optional mixing (F2), off by default) is what keeps such a core
+near the floor there.
 (ii) At the boundary between (a) and (b) -- the plain q0 crossing the floor while an off-axis minimum lies below
 it -- the state is not continuous: on the (a) side the region reaches past the minimum, on the (b) side nothing
 acts; the jump is of the size of what the floor must lift there (small where the bootstrap current leaves a shallow
@@ -113,6 +135,8 @@ __all__ = [
     "RADIUS_ROUND_OFF",
     "face_q",
     "ResistiveFloor",
+    "FLOOR_MIXINGS",
+    "mix_in_region",
     "resistive_floor_steady",
 ]
 
@@ -121,7 +145,7 @@ __all__ = [
 #: ``ActorQED`` default ``qmin_desired = 1.0`` (``src/actors/current/qed_actor.jl``), which FUSE's compound actors
 #: also pass to its separate sawtooth source actor (``ActorSawteethSource``: non-inductive current flattened inside the
 #: same radius; ``flat_factor`` 0.5, width ``min(rho/4, 0.05)``, ``period`` infinite by default).  This package applies
-#: the floor through the resistivity alone (module docstring), so q_min sits at the floor and q0 above it.
+#: the floor through the resistivity alone by default (module docstring), so q_min sits at the floor and q0 above it.
 DEFAULT_Q_FLOOR = 1.0
 #: Branches of the resistive floor, decided by the model state's q (:func:`floor_region`): ``"axis"`` (q below the
 #: floor on axis: the region from the axis), ``"off_axis"`` (q below it off axis only: no change, recorded),
@@ -131,6 +155,10 @@ FLOOR_BRANCHES = ("axis", "off_axis", "none")
 #: cells overlap-weighted, the region by :func:`floor_region`) and ``"grid"`` (FUSE's grid rule: the radius snapped
 #: to a face, the region from the axis; comparison only).
 RESISTIVE_FLOOR_RULES = ("continuous", "grid")
+#: Mixing of the non-inductive current in the floor's region (module docstring, eq. F2): ``"none"`` (default; the
+#: resistivity alone), ``"tapered"`` (weight ``(1 - (rho / rho_inv)^2)^2``, cell-averaged; a hand-chosen shape with no
+#: derivation) or ``"complete"`` (weight 1 inside the region, the overlap for the cut cell).
+FLOOR_MIXINGS = ("none", "tapered", "complete")
 #: Bisection stop of the steady-state flattening radius, in rho (0..1): round-off, not a tolerance.
 RADIUS_ROUND_OFF = 1e-14
 _RADIUS_BISECTIONS = 80     # loop bound only: the bracket is at most one cell wide, 2^-80 of it is far below round-off
@@ -225,22 +253,67 @@ def _overlap_weights(faces, r_in, r_out):
 
 
 
+def _tapered_weights(faces, r_out):
+    """Cell averages of the tapered mixing weight ``u(rho) = (1 - (rho / r_out)^2)^2`` on ``[0, r_out]`` (0 outside),
+    integrated exactly: exactly 0 for a cell with ``lo >= r_out``."""
+    f = np.asarray(faces, float)
+    lo, hi = f[:-1], f[1:]
+    r = float(r_out)
+    w = np.zeros(lo.size)
+    if not r > 0.0:
+        return w
+    a, b = np.clip(lo, 0.0, r), np.clip(hi, 0.0, r)
+
+    def U(x):            # antiderivative of (1 - (x/r)^2)^2
+        return x - 2.0 * x ** 3 / (3.0 * r ** 2) + x ** 5 / (5.0 * r ** 4)
+
+    w = (U(b) - U(a)) / (hi - lo)
+    w[lo >= r] = 0.0
+    return np.clip(w, 0.0, 1.0)
+
+
+def mix_in_region(jni, weight, w):
+    r"""Eq. F2 of the module docstring on cell values: ``jbar = sum(w W j) / sum(w W)``, ``j -> (1 - w) j + w jbar``
+    (``W`` = ``weight``, ``w`` the cells' mixing weights).  Cells with ``w = 0`` are returned unchanged; ``sum(W j)`` is
+    conserved; with no weight anywhere the input is returned."""
+    j = np.asarray(jni, float)
+    W = np.asarray(weight, float)
+    w = np.asarray(w, float)
+    m = w > 0.0
+    if not np.any(m):
+        return j
+    den = float(np.sum(w[m] * W[m]))
+    if not den > 0.0:
+        raise ValueError("the mixing region has no source weight")
+    jbar = float(np.sum(w[m] * W[m] * j[m])) / den
+    out = j.copy()
+    out[m] = (1.0 - w[m]) * j[m] + w[m] * jbar
+    return out
+
+
 class ResistiveFloor:
     r"""Resistivity modifier of the resistive q floor (module docstring, eq. F1): inside the fixed flattening region
     ``[rho_inner, rho_inv]`` the conductivity is the solver's conductivity AT the region's outer edge ``rho_inv``; a
-    cell cut by an edge of the region takes the overlap-weighted conductivity.
+    cell cut by an edge of the region takes the overlap-weighted conductivity.  With ``mixing`` other than ``"none"``
+    (:data:`FLOOR_MIXINGS`) it also mixes the non-inductive current in the region (eq. F2; :meth:`mix_noninductive`),
+    and :meth:`with_solver` attaches both.
 
     For :class:`~.diffusion.CurrentDiffusion` (``resistivity_modifier``; :meth:`with_solver` attaches it to a copy
     of a solver), as :func:`resistive_floor_steady` uses it.  ``rho_faces``: the grid's faces.  The outer layer is
     never touched (the diffusion's ``resistivity_modifier`` acts on the domain cells only).
     """
 
-    def __init__(self, solver, q_floor, rho_inv, rho_faces, rho_inner=0.0):
+    def __init__(self, solver, q_floor, rho_inv, rho_faces, rho_inner=0.0, mixing="none"):
         self.solver = solver
         self.q_floor = _check_q_floor(q_floor)
         self.rho_inv = float(rho_inv)
         self.rho_inner = float(rho_inner)
         self.rho_faces = np.asarray(rho_faces, float)
+        if mixing not in FLOOR_MIXINGS:
+            raise ValueError(f"mixing must be one of {FLOOR_MIXINGS}")
+        if mixing == "tapered" and self.rho_inner != 0.0:
+            raise ValueError("the tapered mixing is defined for a region from the axis only (rho_inner = 0)")
+        self.mixing = mixing
 
     def __call__(self, t, rho_cells, eta, state):
         r_in, r_out = self.rho_inner, self.rho_inv
@@ -256,14 +329,46 @@ class ResistiveFloor:
         eta[cut] = 1.0 / (w[cut] * s_r + (1.0 - w[cut]) / eta[cut])
         return eta
 
+    def mixing_weights(self, faces):
+        """The cells' mixing weights ``w`` of eq. F2 (``"complete"``: the overlap with the region; ``"tapered"``: the
+        cell average of ``(1 - (rho / rho_inv)^2)^2``; ``"none"``: zero)."""
+        if self.mixing == "complete":
+            return _overlap_weights(faces, self.rho_inner, self.rho_inv)
+        if self.mixing == "tapered":
+            return _tapered_weights(faces, self.rho_inv)
+        return np.zeros(len(faces) - 1)
+
+    def mix_noninductive(self, t, rho_cells, jni, weight, state):
+        r"""The non-inductive current mixed in the region (module docstring, eq. F2): the diffusion's
+        ``noninductive_modifier``.  ``jni``: <J_NI.B> on the cells; ``weight``: their source weights
+        ``V' h / (2 pi F^2)`` (:func:`mix_in_region`)."""
+        faces = np.asarray(state.rho_faces, float) if state is not None else self.rho_faces
+        return mix_in_region(jni, weight, self.mixing_weights(faces))
+
     def with_solver(self):
-        """A shallow copy of the solver with this modifier as its ``resistivity_modifier`` (the solver itself is
-        not changed); refused when the solver already has a modifier."""
+        """A shallow copy of the solver with this modifier as its ``resistivity_modifier`` and, with mixing, its
+        :meth:`mix_noninductive` as the ``noninductive_modifier`` (the solver itself is not changed); refused when the
+        solver already has either."""
         if self.solver.resistivity_modifier is not None:
             raise ValueError("the solver already has a resistivity modifier")
+        if getattr(self.solver, "noninductive_modifier", None) is not None:
+            raise ValueError("the solver already has a non-inductive modifier")
         s = copy.copy(self.solver)
         s.resistivity_modifier = self
+        if self.mixing != "none":
+            s.noninductive_modifier = self.mix_noninductive
         return s
+
+    def added_mixing(self, model_jni_fn):
+        """A ``noninductive_modifier`` that adds the change the mixing makes to the MODEL's non-inductive current
+        ``model_jni_fn(t, rho)`` and leaves the rest of a solver's source (corrections, core term, ramp-up term) as it
+        is: for the profiles of a state made of the floored model state plus the corrections' plain steady response
+        (``current_model.assemble``), so that their ``<J_NI.B>`` is the source that state carries (the mixing is
+        linear in the source for a fixed region)."""
+        def fn(t, rho_cells, jni, weight, state):
+            jm = np.asarray(model_jni_fn(t, rho_cells), dtype=float)
+            return np.asarray(jni, float) + (self.mix_noninductive(t, rho_cells, jm, weight, state) - jm)
+        return fn
 
 
 def _min_face_q(q):
@@ -319,7 +424,8 @@ def _floor_effect_record(solver, st0, sol_f, st_f, r_out):
     return out
 
 
-def resistive_floor_steady(solver, rho_faces, q_floor=DEFAULT_Q_FLOOR, t=0.0, psi_boundary=0.0, rule="continuous"):
+def resistive_floor_steady(solver, rho_faces, q_floor=DEFAULT_Q_FLOOR, t=0.0, psi_boundary=0.0, rule="continuous",
+                           mixing="none"):
     r"""Steady state of ``solver`` with the resistive q floor (module docstring, eq. F1 and the steady-state rule).
 
     The plain steady state first.  The branch is the one of :func:`floor_region` (``rule="continuous"``, default):
@@ -352,9 +458,14 @@ def resistive_floor_steady(solver, rho_faces, q_floor=DEFAULT_Q_FLOOR, t=0.0, ps
     current (fraction of Ip).  That record is made in a guard (:func:`_floor_effect_record`): where the floor acted it
     carries ``floor_effect_computed``, and a failure of the record leaves its values NaN with the reason
     (``floor_effect_reason``) and never ends this call or changes the state, the region or any other key.
+
+    ``mixing`` (:data:`FLOOR_MIXINGS`, default ``"none"``): the mixing of the non-inductive current (eq. F2) in every
+    floored steady state, the region search included; recorded as ``floor_mixing`` when not ``"none"``.
     """
     if rule not in RESISTIVE_FLOOR_RULES:
         raise ValueError(f"rule must be one of {RESISTIVE_FLOOR_RULES}")
+    if mixing not in FLOOR_MIXINGS:
+        raise ValueError(f"mixing must be one of {FLOOR_MIXINGS}")
     qf = _check_q_floor(q_floor)
     rf = np.asarray(rho_faces, dtype=float)
     st0 = solver.steady_state(rf, t=t, psi_boundary=psi_boundary)
@@ -368,6 +479,8 @@ def resistive_floor_steady(solver, rho_faces, q_floor=DEFAULT_Q_FLOOR, t=0.0, ps
                q_min_after=float(q0[jmin]), rho_q_min_after=float(rf[jmin]), q_axis_after=float(q0[0]),
                q_floor_met=bool(np.all(q0 >= qf)), n_steady_states=1, d_enclosed_current_max_over_ip=0.0,
                d_psi_axis_cell=0.0, d_v_loop_rel=0.0, d_li3=0.0, current_moved_outside_over_ip=0.0)
+    if mixing != "none":
+        rec["floor_mixing"] = mixing
     if not q0[-1] >= qf:
         raise QFloorRefused(f"q = {q0[-1]:.4g} at the domain edge is below the floor q_floor = {qf:g}: the core "
                             "cannot be held at the floor")
@@ -378,7 +491,7 @@ def resistive_floor_steady(solver, rho_faces, q_floor=DEFAULT_Q_FLOOR, t=0.0, ps
             return st0, rec, solver
         st = sol = q = None
         for k in range(1, k_max + 1):
-            sol = ResistiveFloor(solver, qf, rho_inv=rf[k], rho_faces=rf).with_solver()
+            sol = ResistiveFloor(solver, qf, rho_inv=rf[k], rho_faces=rf, mixing=mixing).with_solver()
             st = sol.steady_state(rf, t=t, psi_boundary=psi_boundary)
             rec["n_steady_states"] += 1
             q = face_q(st, phi_b)
@@ -397,7 +510,7 @@ def resistive_floor_steady(solver, rho_faces, q_floor=DEFAULT_Q_FLOOR, t=0.0, ps
         branch = "axis"
 
         def ev(r):
-            s_ = ResistiveFloor(solver, qf, rho_inv=r, rho_inner=r_in, rho_faces=rf).with_solver()
+            s_ = ResistiveFloor(solver, qf, rho_inv=r, rho_inner=r_in, rho_faces=rf, mixing=mixing).with_solver()
             st_ = s_.steady_state(rf, t=t, psi_boundary=psi_boundary)
             rec["n_steady_states"] += 1
             q_ = face_q(st_, phi_b)

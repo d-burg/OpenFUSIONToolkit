@@ -1849,7 +1849,7 @@ def _check_oft_env(oft_env, nthreads):
 def fit_kinetic_slice(discharge_file, t, *, mesh, export_mesh=None, beam_description=None, ida_lite=None, profile_source="ida_lite",
                       profile_tree=None, fast_ion_source="classical_slowing_down", out_dir=None, setup_only=False, on_refusal="raise",
                       write_gfile="converged", fit_settings=None, beam_time_axis=None, ida_lite_time_unit="ms",
-                      label=None, oft_env=None, export_rescore=True, **overrides):
+                      label=None, oft_env=None, export_rescore=True, core_mode=False, **overrides):
     '''Kinetic reconstruction of the slice ``t`` of a discharge file, with the stated defaults
     :data:`.kinetic_defaults.KINETIC_DEFAULTS` (any of them replaced by a keyword of the same name).
 
@@ -1940,6 +1940,11 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, export_mesh=None, beam_descrip
     @param write_gfile ``"converged"`` (default): the fit's g-file only for a converged status; ``"always"``: also
     ``fit.<status>.geqdsk`` for any other status that has a fitted equilibrium
     @param fit_settings ``kinetic.fit.FitSettings`` (None: its defaults)
+    @param core_mode False (default): the fit as given.  True: the NON-DEFAULT "core mode" of
+    ``kinetic.fit.core_mode_settings`` (bound_handling "active_set", the core term ``a_core`` free, the tapered mixing
+    of the non-inductive current in the q floor's region) applied to ``fit_settings`` and the model settings;
+    recorded as ``record["core_mode"]``.  It changes the stopping criterion (bound handling) and the model; not approved
+    as a default
     @param beam_time_axis Unit of the beam power nodes' time dimension (e.g. ``"ms"``; None: the stored unit, or
     when the file states none the module's :data:`.fetch.BEAM_TIME_UNIT`, recorded as stated by the module and taken
     only when the slice time lies inside the node's time range); a stated unit wins over the module's
@@ -2060,7 +2065,7 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, export_mesh=None, beam_descrip
             out = _run(discharge_file, t, mesh, ida_lite, beam_description, vals, rec, stage, gpath, setup_only,
                        fit_settings, beam_time_axis, ida_lite_time_unit, label, out_dir, write_gfile, paths,
                        profile_source, profile_tree, fast_ion_source, export_mesh if export_on else None, oft_env,
-                       bool(export_rescore))
+                       bool(export_rescore), bool(core_mode))
             return finish(**out)
     except ValueError as exc:
         rec["refusal"] = {"class": type(exc).__name__, "message": str(exc), "stage": stage[0]}
@@ -2079,7 +2084,7 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, export_mesh=None, beam_descrip
 
 def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_settings, beam_time_axis,
          ida_time_unit, label, out_dir, write_gfile, paths, profile_source, profile_tree, fast_ion_source,
-         export_mesh, oft_env=None, export_rescore=True):
+         export_mesh, oft_env=None, export_rescore=True, core_mode=False):
     from OpenFUSIONToolkit.TokaMaker.eqdsk import GEQDSKEquilibrium
     from OpenFUSIONToolkit.TokaMaker.kinetic import zeff_sources
     from OpenFUSIONToolkit.TokaMaker.kinetic.current_model import CurrentModelSettings
@@ -2350,6 +2355,11 @@ def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_se
                             reference_points=None, initial_profiles=(xj, jj, pg))
     fwd = ForwardSettings(vsc=dict(K["vsc"]), order=K["order"])
     model_settings = None if npts is None else CurrentModelSettings(profile_points=npts)
+    if core_mode:
+        # the NON-DEFAULT core mode (kinetic.fit.CORE_MODE): settings mapped here, recorded
+        from OpenFUSIONToolkit.TokaMaker.kinetic.fit import CORE_MODE, core_mode_settings
+        fit_settings, model_settings = core_mode_settings(fit_settings, model_settings)
+        rec["core_mode"] = dict(CORE_MODE)
     inputs = dict(kinetic_inputs=ki, ida_lite=ida, kinetics=kin, kinetics_pass0=kin0, sources=src, beams=beams,
                   beam_optics=optics, beam_model=model, beam_sources=s, slice_data=sl, machine=machine,
                   forward_settings=fwd, data=data)

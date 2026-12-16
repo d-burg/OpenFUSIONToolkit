@@ -96,7 +96,10 @@ raises unless ``extrapolate=True`` was asked for explicitly
 (:func:`as_profile_function`, :func:`as_time_function`).
 
 Resistivity hook: ``resistivity_modifier(t, rho, eta, state) -> eta`` modifies the resistivity of the cells (the
-resistive q floor of :mod:`.sawtooth` uses it); the outer layer is not touched.
+resistive q floor of :mod:`.sawtooth` uses it); the outer layer is not touched.  Non-inductive hook:
+``noninductive_modifier(t, rho, jni, weight, state) -> jni`` replaces the cell values of ``<J_NI.B>`` (the q floor's
+mixing of the non-inductive current uses it), ``weight = V' h / (2 pi F^2)`` the cell's source weight
+(``s_c = weight * jni``); the outer layer is not touched.
 
 Design choices (documented defaults)
 ------------------------------------
@@ -525,6 +528,11 @@ class CurrentDiffusion:
     resistivity_modifier
         Optional ``(t, rho_cells, eta, state) -> eta`` (the q floor's hook;
         module docstring).
+    noninductive_modifier
+        Optional ``(t, rho_cells, jni, weight, state) -> jni``: the cell
+        values of ``<J_NI.B>`` the solver uses (the q floor's mixing; module
+        docstring); ``weight`` = ``V' h / (2 pi F^2)`` of each cell, so the
+        cell source is ``weight * jni``.
     extrapolate_inputs
         ``False`` (default): ``conductivity`` and ``j_ni`` tables are evaluated
         only inside their rho range, and a request outside raises.
@@ -543,7 +551,7 @@ class CurrentDiffusion:
     """
 
     def __init__(self, geometry, conductivity, boundary, j_ni=None, resistivity_modifier=None, outer_layer=None,
-                 extrapolate_inputs=False):
+                 extrapolate_inputs=False, noninductive_modifier=None):
         if not isinstance(geometry, FluxSurfaceGeometry):
             raise TypeError("geometry must be a FluxSurfaceGeometry")
         if float(geometry.dphib_dt) != 0.0:
@@ -558,6 +566,7 @@ class CurrentDiffusion:
             raise TypeError("boundary must be IpBoundary")
         self.boundary = boundary
         self.resistivity_modifier = resistivity_modifier
+        self.noninductive_modifier = noninductive_modifier
         self._static_cache = {}
         self._base_cache = OrderedDict()      # the memo: (t, faces) -> coefficients that do not depend on sigma
         if isinstance(outer_layer, str):
@@ -658,6 +667,13 @@ class CurrentDiffusion:
                 while len(self._base_cache) > _BASE_CACHE_SIZE:
                     self._base_cache.popitem(last=False)
         jni, k_f, s_c, lay_a, lay_b, f_lcfs, bc = base
+        if self.noninductive_modifier is not None:
+            # the q floor's mixing of <J_NI.B> (module docstring): new arrays, the memo's are never changed
+            wgt = Vc / (2.0 * np.pi * Fc ** 2) * h
+            jni = np.asarray(self.noninductive_modifier(t, rc, jni, wgt, state), dtype=float)
+            if jni.shape != rc.shape or np.any(~np.isfinite(jni)):
+                raise ValueError("the non-inductive modifier must return finite cell values")
+            s_c = wgt * jni
         m_c = Vc * gc["avg_inv_r2"] * sigma / (2.0 * np.pi * Fc) * h
         return _Coeffs(t=t, k_f=k_f, F_f=gf["fpol"], m_c=m_c, s_c=s_c, sigma_c=sigma, jni_c=jni, geo_c=gc, geo=geo,
                        bc_value=bc, layer_A=lay_a, layer_B=lay_b, F_lcfs=f_lcfs)

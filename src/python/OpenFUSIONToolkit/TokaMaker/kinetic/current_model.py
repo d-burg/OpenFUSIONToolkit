@@ -498,6 +498,11 @@ class CurrentModelSettings:
     # OPTIONAL smooth edge of the floor's conductivity cap (sawtooth.FLOOR_EDGES, eq. F3): "sharp" (default) or
     # "smooth"; needs core_relaxation "q_floor"; left out of as_dict when "sharp"
     floor_edge: str = "sharp"
+    # OPTIONAL partial flattening (sawtooth eq. F4): the fraction f in (0, 1] by which the conductivity and the model's
+    # non-inductive current are flattened inside the q < q_floor region of the resulting state; 1.0 (default) is the
+    # floor of eq. F1 with floor_mixing as given; f < 1 carries its own mixing (floor_mixing "none" or "complete",
+    # sharp edge); needs core_relaxation "q_floor"; left out of as_dict when 1.0
+    floor_fraction: float = 1.0
     # OPTIONAL radius of the core term's axis lobe (CORE_RADII): "fixed" (default, CORE_TERM_RHO_C) or "floor" (the q
     # floor's inversion radius of the same assembly, CORE_RADIUS_RULE; needs core_relaxation "q_floor"); used only when
     # a_core is given; left out of as_dict when "fixed"
@@ -528,6 +533,11 @@ class CurrentModelSettings:
             raise ValueError(f"floor_edge must be one of {_saw.FLOOR_EDGES}")
         if self.floor_edge != "sharp" and self.core_relaxation != "q_floor":
             raise ValueError("floor_edge is the edge of the q floor's cap: it needs core_relaxation 'q_floor'")
+        fr = _saw.check_floor_fraction(self.floor_fraction)
+        if fr < 1.0:
+            if self.core_relaxation != "q_floor":
+                raise ValueError("floor_fraction acts in the q floor's region: it needs core_relaxation 'q_floor'")
+            _saw._check_partial(self.floor_mixing, self.floor_edge)
         if self.core_radius not in CORE_RADII:
             raise ValueError(f"core_radius must be one of {CORE_RADII}")
         if self.core_radius == "floor" and self.core_relaxation != "q_floor":
@@ -573,6 +583,8 @@ class CurrentModelSettings:
             d.pop("floor_mixing", None)          # likewise
         if d.get("floor_edge") == "sharp":
             d.pop("floor_edge", None)            # likewise
+        if d.get("floor_fraction") == 1.0:
+            d.pop("floor_fraction", None)        # likewise
         if d.get("core_radius") == "fixed":
             d.pop("core_radius", None)           # likewise
         if self.knots is None:
@@ -1244,7 +1256,7 @@ def assemble(lag, kin, src, params, cfg, ip):
         if sol_f_used.resistivity_modifier is not None:
             sol_prof = copy.copy(sol)
             sol_prof.resistivity_modifier = sol_f_used.resistivity_modifier
-            if cfg.floor_mixing != "none":
+            if sol_f_used.resistivity_modifier.mixes:
                 # the state carries the MODEL's mixed non-inductive current (sawtooth eq. F2) and the corrections',
                 # core term's and ramp-up term's own, unmixed
                 sol_prof.noninductive_modifier = sol_f_used.resistivity_modifier.added_mixing(sol_m.jni_fn)
@@ -1380,9 +1392,14 @@ def assemble(lag, kin, src, params, cfg, ip):
 
 
 def _floor_edge_kw(cfg):
-    """The floor's ``edge`` argument where it is not the default (so the default call is unchanged)."""
+    """The floor's ``edge`` and ``fraction`` arguments where they are not the defaults (so the default call is
+    unchanged)."""
     e = getattr(cfg, "floor_edge", "sharp")
-    return {} if e == "sharp" else dict(edge=e)
+    kw = {} if e == "sharp" else dict(edge=e)
+    f = float(getattr(cfg, "floor_fraction", 1.0))
+    if f != 1.0:
+        kw["fraction"] = f
+    return kw
 
 
 #: What the ``*_floored_uncorrected`` entries of the core record are (recorded with them).

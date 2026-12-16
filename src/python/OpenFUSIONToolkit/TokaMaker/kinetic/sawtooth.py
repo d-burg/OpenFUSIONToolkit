@@ -121,6 +121,27 @@ bisection of ``rho_inv`` on the criterion q >= floor on every face) meets the fl
 sharp cap, and the face where q reaches the floor need not be at ``rho_inv``: the record gives ``q`` at ``rho_inv``
 and the minimum of q in ``[0, rho_inv + delta]`` with its rho.  Defined for a region from the axis only.
 
+OPTIONAL partial flattening (``fraction`` ``f`` in (0, 1]; 1 by default, everything above bit for bit).  With
+``f < 1``, on the branch (a) only (the other branches unchanged), the region is ``[0, rho_1]`` and inside it
+
+.. code-block:: text
+
+    sigma(rho) -> (1 - f) sigma(rho) + f sigma(rho_1),     <J_NI.B> -> (1 - f) <J_NI.B> + f jbar           (F4)
+
+the cut cell with the weight ``f w`` (``w`` its overlap) in both, i.e. eq. F1 and the complete mixing of eq. F2 with
+their weights times ``f``.  The CONDUCTIVITY is blended, not the resistivity: the diffusion takes the cell integral of
+the conductivity, the cut cell's overlap rule is a blend of conductivities, and at a fixed loop voltage the inductive
+current is ``sigma E``, so ``f`` is the fraction by which the inductive current is flattened, as it is for the
+non-inductive current (a blend of resistivities would flatten by a fraction that depends on the resistivity ratio).
+Both are continuous at ``rho_1`` (the blend equals the plain value there) and in ``rho_1`` (the cut cell);
+``sum W <J_NI.B>`` inside the region is conserved.  The region is the q < floor region of the RESULTING state itself:
+``rho_1`` is the fixed point of ``g(r)`` = (the outermost upward crossing of the floor by the state flattened on
+``[0, r]``, 0 if none) ``- r``, so q is below the floor inside ``rho_1`` and at or above it outside, q = floor at
+``rho_1`` to round-off, and q falls from the floor at ``rho_1`` to ``q0`` < floor on the axis.  ``g(0) > 0`` (the plain
+state's crossing).  As ``f -> 1`` the weights become those of eq. F1 with the complete mixing (the region rules
+differ: that of F1 is the smallest edge whose state has q >= floor everywhere); ``f = 1`` itself is eq. F1 with the
+``mixing`` given.  Neither the tapered mixing nor the smooth edge combines with ``f < 1``.
+
 ``rule="grid"`` (an argument of :func:`resistive_floor_steady` only, for comparison) is FUSE's grid rule: the radius
 snapped to a grid face (the first face whose steady state meets the floor) and the region always starting at the
 axis.
@@ -160,6 +181,7 @@ __all__ = [
     "FLOOR_MIXINGS",
     "FLOOR_EDGES",
     "FLOOR_EDGE_WIDTH",
+    "check_floor_fraction",
     "edge_window",
     "edge_width",
     "mix_in_region",
@@ -200,6 +222,25 @@ _RADIUS_BISECTIONS = 80     # loop bound only: the bracket is at most one cell w
 class QFloorRefused(ValueError):
     """The q floor cannot act without changing the current at the domain edge: q below the floor at the domain
     edge."""
+
+
+def check_floor_fraction(fraction):
+    """The flattening fraction ``f`` of eq. F4 checked: a finite number in (0, 1]."""
+    if isinstance(fraction, (bool, np.bool_, str, bytes)):
+        raise ValueError("the floor fraction must be a number in (0, 1]")
+    f = float(fraction)
+    if not (np.isfinite(f) and 0.0 < f <= 1.0):
+        raise ValueError("the floor fraction must be a number in (0, 1]")
+    return f
+
+
+def _check_partial(mixing, edge):
+    """A fraction below 1 (eq. F4) carries its own mixing: the tapered mixing and the smooth edge are refused."""
+    if mixing == "tapered":
+        raise ValueError("a floor fraction below 1 mixes the non-inductive current with its own weight: it cannot be "
+                         "combined with the tapered mixing")
+    if edge != "sharp":
+        raise ValueError("a floor fraction below 1 is defined with the sharp edge only")
 
 
 def _check_q_floor(q_floor):
@@ -373,12 +414,18 @@ class ResistiveFloor:
     never touched (the diffusion's ``resistivity_modifier`` acts on the domain cells only).
     """
 
-    def __init__(self, solver, q_floor, rho_inv, rho_faces, rho_inner=0.0, mixing="none", edge="sharp"):
+    def __init__(self, solver, q_floor, rho_inv, rho_faces, rho_inner=0.0, mixing="none", edge="sharp",
+                 fraction=1.0):
         self.solver = solver
         self.q_floor = _check_q_floor(q_floor)
         self.rho_inv = float(rho_inv)
         self.rho_inner = float(rho_inner)
         self.rho_faces = np.asarray(rho_faces, float)
+        self.fraction = check_floor_fraction(fraction)
+        if self.fraction < 1.0:
+            _check_partial(mixing, edge)
+            if self.rho_inner != 0.0:
+                raise ValueError("the partial flattening is defined for a region from the axis only (rho_inner = 0)")
         if mixing not in FLOOR_MIXINGS:
             raise ValueError(f"mixing must be one of {FLOOR_MIXINGS}")
         if mixing == "tapered" and self.rho_inner != 0.0:
@@ -392,7 +439,10 @@ class ResistiveFloor:
 
     def cap_weights(self, faces):
         """The cells' weights ``w`` of the cap (``sigma_cell -> w sigma(rho_inv) + (1 - w) sigma_cell``): the overlap
-        with the region (``"sharp"``) or the cell averages of the window of eq. F3 (``"smooth"``)."""
+        with the region (``"sharp"``) or the cell averages of the window of eq. F3 (``"smooth"``); with a fraction
+        ``f < 1`` (eq. F4) the overlap times ``f``."""
+        if self.fraction < 1.0:
+            return self.fraction * _overlap_weights(faces, 0.0, self.rho_inv)
         if self.edge == "smooth":
             f = np.asarray(faces, float)
             return _smooth_edge_weights(f, self.rho_inv, edge_width(self.rho_inv, f[-1]))
@@ -401,8 +451,8 @@ class ResistiveFloor:
     def __call__(self, t, rho_cells, eta, state):
         r_in, r_out = self.rho_inner, self.rho_inv
         faces = np.asarray(state.rho_faces, float) if state is not None else self.rho_faces
-        if self.edge == "smooth":
-            # the smooth edge (eq. F3): the cut-cell formula with the window's cell averages
+        if self.edge == "smooth" or self.fraction < 1.0:
+            # the smooth edge (eq. F3) or the partial flattening (eq. F4): the cut-cell formula with these weights
             w = self.cap_weights(faces)
             if not np.any(w > 0.0):
                 return eta
@@ -424,12 +474,20 @@ class ResistiveFloor:
 
     def mixing_weights(self, faces):
         """The cells' mixing weights ``w`` of eq. F2 (``"complete"``: the overlap with the region; ``"tapered"``: the
-        cell average of ``(1 - (rho / rho_inv)^2)^2``; ``"none"``: zero)."""
+        cell average of ``(1 - (rho / rho_inv)^2)^2``; ``"none"``: zero).  With a fraction ``f < 1`` (eq. F4): the
+        overlap times ``f``, whatever ``mixing`` says."""
+        if self.fraction < 1.0:
+            return self.cap_weights(faces)
         if self.mixing == "complete":
             return _overlap_weights(faces, self.rho_inner, self.rho_inv)
         if self.mixing == "tapered":
             return _tapered_weights(faces, self.rho_inv)
         return np.zeros(len(faces) - 1)
+
+    @property
+    def mixes(self):
+        """Whether this floor mixes the non-inductive current (a mixing other than ``"none"``, or ``f < 1``)."""
+        return self.mixing != "none" or self.fraction < 1.0
 
     def mix_noninductive(self, t, rho_cells, jni, weight, state):
         r"""The non-inductive current mixed in the region (module docstring, eq. F2): the diffusion's
@@ -448,7 +506,7 @@ class ResistiveFloor:
             raise ValueError("the solver already has a non-inductive modifier")
         s = copy.copy(self.solver)
         s.resistivity_modifier = self
-        if self.mixing != "none":
+        if self.mixes:
             s.noninductive_modifier = self.mix_noninductive
         return s
 
@@ -518,7 +576,7 @@ def _floor_effect_record(solver, st0, sol_f, st_f, r_out):
 
 
 def resistive_floor_steady(solver, rho_faces, q_floor=DEFAULT_Q_FLOOR, t=0.0, psi_boundary=0.0, rule="continuous",
-                           mixing="none", edge="sharp"):
+                           mixing="none", edge="sharp", fraction=1.0):
     r"""Steady state of ``solver`` with the resistive q floor (module docstring, eq. F1 and the steady-state rule).
 
     The plain steady state first.  The branch is the one of :func:`floor_region` (``rule="continuous"``, default):
@@ -560,6 +618,14 @@ def resistive_floor_steady(solver, rho_faces, q_floor=DEFAULT_Q_FLOOR, t=0.0, ps
     ``q_at_rho_floor`` (the face q interpolated at ``rho_floor``), ``q_min_in_band`` and its
     ``rho_q_min_in_band_domain`` (the minimum over the faces in ``[0, rho_floor + delta]``; rho of the domain); ``n_cells_flattened`` and ``n_cells_cut`` then count the
     cells with a window weight above 0 and below 1.
+
+    ``fraction`` (``f``, default 1: everything above, bit for bit): with ``f < 1`` the partial flattening of eq. F4 on
+    the branch ``"axis"`` (rule ``"continuous"``, sharp edge, no tapered mixing; the other branches unchanged), its
+    region ``[0, rho_1]`` the fixed point ``g(rho_1) = 0`` (module docstring): the faces from the axis outward are
+    scanned for the first ``r`` with ``g(r) <= 0`` (``g(0) > 0``: the plain state's crossing), and ``r`` is bisected
+    to :data:`RADIUS_ROUND_OFF` inside that bracket; the upper end is taken.  No such face inside the domain is refused
+    (:class:`QFloorRefused`).  Recorded: ``floor_fraction``, ``rho_floor`` (= ``rho_1``), ``q_at_rho_floor`` (the
+    face q interpolated there), ``fixed_point`` (``g`` at both ends of the final bracket and its width).
     """
     if rule not in RESISTIVE_FLOOR_RULES:
         raise ValueError(f"rule must be one of {RESISTIVE_FLOOR_RULES}")
@@ -568,6 +634,11 @@ def resistive_floor_steady(solver, rho_faces, q_floor=DEFAULT_Q_FLOOR, t=0.0, ps
     if edge not in FLOOR_EDGES:
         raise ValueError(f"edge must be one of {FLOOR_EDGES}")
     qf = _check_q_floor(q_floor)
+    frac = check_floor_fraction(fraction)
+    if frac < 1.0:
+        _check_partial(mixing, edge)
+        if rule != "continuous":
+            raise ValueError("a floor fraction below 1 needs the continuous rule")
     rf = np.asarray(rho_faces, dtype=float)
     st0 = solver.steady_state(rf, t=t, psi_boundary=psi_boundary)
     phi_b = solver.geometry_at(t).phi_b
@@ -583,6 +654,8 @@ def resistive_floor_steady(solver, rho_faces, q_floor=DEFAULT_Q_FLOOR, t=0.0, ps
                d_psi_axis_cell=0.0, d_v_loop_rel=0.0, d_li3=0.0, current_moved_outside_over_ip=0.0)
     if mixing != "none":
         rec["floor_mixing"] = mixing
+    if frac < 1.0:
+        rec["floor_fraction"] = frac
     if edge != "sharp":
         rec["floor_edge"] = edge
     if not q0[-1] >= qf:
@@ -615,21 +688,37 @@ def resistive_floor_steady(solver, rho_faces, q_floor=DEFAULT_Q_FLOOR, t=0.0, ps
 
         def ev(r):
             s_ = ResistiveFloor(solver, qf, rho_inv=r, rho_inner=r_in, rho_faces=rf, mixing=mixing,
-                                edge=edge).with_solver()
+                                edge=edge, fraction=frac).with_solver()
             st_ = s_.steady_state(rf, t=t, psi_boundary=psi_boundary)
             rec["n_steady_states"] += 1
             q_ = face_q(st_, phi_b)
+            if frac < 1.0:
+                # eq. F4: g(r) = the state's outermost upward crossing of the floor minus r (0 - r if none)
+                if not q_[-1] >= qf:
+                    raise QFloorRefused(f"q = {q_[-1]:.4g} at the domain edge is below the floor q_floor = {qf:g}")
+                ups = [c["rho"] for c in floor_crossings(rf, q_, qf) if c["direction"] == "up"]
+                return -((ups[-1] if ups else 0.0) - r), (st_, s_, q_)
             return _min_face_q(q_) - qf, (st_, s_, q_)
 
         lo, hi, best = r_in, None, None
-        for r in [float(x) for x in rf if r_in < x < r_max] + [r_max]:
+        if frac < 1.0:
+            g_lo = r_max                     # the plain state (empty region): its outermost crossing
+            scan = [float(x) for x in rf if r_in < x < rf[-1]]
+        else:
+            scan = [float(x) for x in rf if r_in < x < r_max] + [r_max]
+        for r in scan:
             fr, cand = ev(r)
             best = cand
             if fr >= 0.0:
-                hi = r
+                hi, g_hi = r, -fr
                 break
             lo = r
+            if frac < 1.0:
+                g_lo = -fr
         if hi is None:
+            if frac < 1.0:
+                raise QFloorRefused(f"floor fraction {frac:g}: no region [0, r] whose state's q = q_floor radius is r "
+                                    "(eq. F4 has no fixed point inside the domain)")
             r_use = r_max                    # not even the outermost crossing meets the floor: keep it (as FUSE)
         else:
             for _ in range(_RADIUS_BISECTIONS):
@@ -639,9 +728,16 @@ def resistive_floor_steady(solver, rho_faces, q_floor=DEFAULT_Q_FLOOR, t=0.0, ps
                 fm, cand = ev(mid)
                 if fm >= 0.0:
                     hi, best = mid, cand
+                    if frac < 1.0:
+                        g_hi = -fm
                 else:
                     lo = mid
+                    if frac < 1.0:
+                        g_lo = -fm
             r_use = hi
+            if frac < 1.0:
+                rec["fixed_point"] = dict(g_upper=float(g_hi), g_lower=float(g_lo), r_lower=float(lo),
+                                          bracket=float(hi - lo))
         st, sol, q = best
     rc = 0.5 * (rf[1:] + rf[:-1])
     if edge == "smooth":
@@ -654,6 +750,8 @@ def resistive_floor_steady(solver, rho_faces, q_floor=DEFAULT_Q_FLOOR, t=0.0, ps
                    rho_q_min_in_band_domain=float(rf[jb]))
     else:
         w = _overlap_weights(rf, r_in, r_use)
+    if frac < 1.0:
+        rec["q_at_rho_floor"] = float(np.interp(r_use, rf, q))
     sig = np.asarray(solver.sigma_fn(t, np.array([rc[0], r_use])), float)
     j1 = int(np.argmin(np.where(np.isfinite(q), q, np.inf)))
     rec.update(acted=True, floor_branch=branch, n_cells_flattened=int(np.count_nonzero(w > 0.0)),
@@ -669,4 +767,6 @@ def resistive_floor_steady(solver, rho_faces, q_floor=DEFAULT_Q_FLOOR, t=0.0, ps
                                                q_floor_met_floored_uncorrected=rec["q_floor_met_floored_uncorrected"]))
     if edge != "sharp":
         st.meta["q_floor"]["edge"] = edge
+    if frac < 1.0:
+        st.meta["q_floor"]["fraction"] = frac
     return st, rec, sol

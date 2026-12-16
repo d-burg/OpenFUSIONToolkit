@@ -146,6 +146,18 @@ Because ``g_k`` is a polynomial in ``rho_tor,norm^2`` (~ ``psi_N`` near the magn
 vanish identically on the magnetic axis.  Every fit records what its corrections did to the core
 (:func:`correction_core_effect`).
 
+OPTIONAL core term (:func:`core_term_shape`, parameter ``a_core``; absent unless given -- a fit frees it only when
+``a_core`` is named in ``fit.FitSettings.free``, which needs ``bound_handling="active_set"``): the axis lobe
+``B_{0,4}(v) = (1 - v)^4``, ``v = (rho_tor,norm / rho_c)^2`` clipped to [0, 1] (``rho_c`` = :data:`CORE_TERM_RHO_C`),
+minus the return shape ``(1 - rho_tor,norm^2)^2`` over the whole plasma, each normalized to ``|Ip|`` on the diffusion
+cells and the outer layer (the quadrature of the corrections): zero net current; ``a_core`` is the fraction of ``|Ip|``
+in the axis lobe (a > 0 peaks the core current and lowers q0).  It is added with the corrections (after the floor where
+the q floor acts).  The diffusion solver gets it EXACTLY: its ``<J_NI.B>`` is the table of the other sources plus the
+term evaluated as a function of the domain's rho, and the outer layer's samples plus the term at the layer's rho (the
+narrow lobe through the PCHIP table would leave a net current and a source that is not affine in ``a_core``).  So the
+solver's source is affine in ``a_core`` to round-off.  The assembly records the term (``assembly["core_term"]``) and
+its current on the cells exactly (part ``core_term``).
+
 OPTIONAL ramp-up current term (:func:`ramp_term`, parameter ``s_ramp`` in 1/s; absent unless given, a prototype):
 during a current ramp the loop voltage is not uniform.  With ``s`` the growth rate of the inductive current, the
 self-similar loop-voltage shape ``f_s`` solves ``(k f_s')' = s a f_s`` (``k f_s'(0) = 0``; ``a``, ``k`` of the flux
@@ -255,6 +267,16 @@ BERNSTEIN_LOBE_PEAKS_RHO = (0.0, 0.5, float(np.sqrt(0.5)), float(np.sqrt(0.75)))
 CORRECTION_ZONES = ((0, 1), (1, 2), (2, 3))
 #: Number of current-correction dipoles.
 N_CORRECTIONS = len(CORRECTION_ZONES)
+#: Radius rho_c (rho_tor,norm) of the OPTIONAL core term's axis lobe (:func:`core_term_shape`).  HAND-SET, NOT
+#: APPROVED: no derivation (the value of an external prototype; the earlier design took the q floor's radius).
+CORE_TERM_RHO_C = 0.30
+#: Lobe of the core term: the degree-4 Bernstein lobe m = 0 in ``v = (rho / rho_c)^2``.
+CORE_TERM_LOBE = 0
+#: The core term's shape (recorded with it).
+CORE_TERM_SHAPE = ("|Ip| B_{0,4}(v)/I0 - |Ip| (1 - rho^2)^2/I_w, v = (rho_tor,norm / rho_c)^2 clipped to [0, 1], rho = "
+                   "rho_tor,norm; I0, I_w the unit shapes' currents on the diffusion cells and the outer layer; zero "
+                   "net current, the return spread over the whole plasma; amplitude a_core = fraction of |Ip| in the "
+                   "axis lobe; given to the solver as an exact function (no table)")
 #: rho_tor,norm inside which the corrections' change of the enclosed current is reported
 #: (:func:`correction_core_effect`).
 CORRECTION_CORE_RHO = 0.3
@@ -570,10 +592,19 @@ def full_params(params):
     p.update(params or {})
     p["a_corr"] = tuple(float(v) for v in p["a_corr"])
     p["ip_rel"] = float(p["ip_rel"] if p.get("ip_rel") is not None else 0.0)
+    # the OPTIONAL core term (core_term_shape): present only when given, so the default parameters (and every record
+    # of them) are as before the option existed
+    if "a_core" in p:
+        p["a_core"] = float(p["a_core"] if p["a_core"] is not None else 0.0)
     # the OPTIONAL ramp-up term (ramp_term): present only when given
     if "s_ramp" in p:
         p["s_ramp"] = float(p["s_ramp"] if p["s_ramp"] is not None else 0.0)
     return p
+
+
+def core_amplitude(p):
+    """The core term's amplitude of the (full) parameters ``p``: 0 when the option is not in use."""
+    return float(p.get("a_core", 0.0) or 0.0)
 
 
 def ramp_rate(p):
@@ -833,6 +864,80 @@ def correction_shapes(lag, cfg, ip):
     return out
 
 
+def _core_lobe(rho, rho_c):
+    """The core term's axis lobe at rho_tor,norm ``rho``: ``B_{0,4}(v)``, ``v = (rho / rho_c)^2`` in [0, 1]."""
+    return bernstein_lobe(np.clip(np.asarray(rho, dtype=float) / float(rho_c), 0.0, 1.0), CORE_TERM_LOBE)
+
+
+def _core_return(rho):
+    """The core term's whole-plasma return shape ``(1 - rho^2)^2`` (rho_tor,norm in [0, 1]; zero outside)."""
+    u = np.clip(np.asarray(rho, dtype=float) ** 2, 0.0, 1.0)
+    return (1.0 - u) ** 2
+
+
+def core_term_coefficients(lag, cfg, ip, rho_c=CORE_TERM_RHO_C):
+    """The weights ``(|Ip| / I0, |Ip| / I_w)`` of the core term's axis lobe and return shape
+    (:func:`core_term_shape`): ``I0``, ``I_w`` the currents of the unit shapes on the diffusion cells (midpoints) and
+    the outer layer's quadrature, as :func:`correction_shapes` normalizes, so each part carries ``|Ip|`` and their
+    difference none."""
+    rc_ = float(rho_c)
+    if not (np.isfinite(rc_) and 0.0 < rc_ < 1.0):
+        raise ValueError(f"the core term's radius rho_c must be in (0, 1), got {rho_c!r}")
+    geom, layer, rmap = lag["geom"], lag["layer"], lag["rho_map"]
+    rf = CurrentState.uniform_faces(cfg.n_cells)
+    rcell = 0.5 * (rf[1:] + rf[:-1])
+    gcell = geom.evaluate(rcell, ["dvol_drho", "fpol"])
+    w_dom = gcell["dvol_drho"] / (2.0 * np.pi * gcell["fpol"] ** 2) * np.diff(rf)
+    rho_std_c = rcell * rmap.rho_edge
+    rho_l = rmap.rho_of_psin(layer.psi_n)
+    f_lcfs = float(layer.fpol_lcfs)
+    i0 = f_lcfs * (float(np.sum(w_dom * _core_lobe(rho_std_c, rc_)))
+                   + float(layer.integral(layer.source_density(_core_lobe(rho_l, rc_)))))
+    if not (np.isfinite(i0) and i0 > 0.0):
+        raise ModelFailure(f"the core term's axis lobe carries no current on the diffusion cells (rho_c = {rc_:.4f})")
+    iw = f_lcfs * (float(np.sum(w_dom * _core_return(rho_std_c)))
+                   + float(layer.integral(layer.source_density(_core_return(rho_l)))))
+    ipv = abs(float(ip))
+    return ipv / i0, ipv / iw
+
+
+def core_term_values(rho, coeffs, rho_c=CORE_TERM_RHO_C):
+    """The core term's unit shape ``g_c`` at rho_tor,norm ``rho`` (exact evaluation, no table)."""
+    w_axis, w_ret = coeffs
+    return w_axis * _core_lobe(rho, rho_c) - w_ret * _core_return(rho)
+
+
+def core_term_shape(lag, cfg, ip, rho_c=CORE_TERM_RHO_C):
+    """Unit shape g_c of the OPTIONAL core term on the physics grid (<J.B> [A T/m^2] per unit amplitude; records).
+
+    The axis lobe ``B_{0,4}(v) = (1 - v)^4``, ``v = (rho_tor,norm / rho_c)^2`` clipped to [0, 1] (peak on the axis,
+    zero for ``rho_tor,norm >= rho_c``, value and three derivatives zero there), minus the return shape
+    ``(1 - rho_tor,norm^2)^2`` (value and slope zero at the edge), each normalized to ``|Ip|``
+    (:func:`core_term_coefficients`): net current zero to round-off on the solver's quadrature; a polynomial in
+    ``rho^2`` inside ``rho_c`` (``dg_c/drho = 0`` on the axis).  The amplitude ``a_core`` is the fraction of ``|Ip|``
+    in the axis lobe.  The solver gets the exact function (:func:`core_term_inputs`)."""
+    co = core_term_coefficients(lag, cfg, ip, rho_c)
+    return core_term_values(np.asarray(lag["phys"]["rho"], dtype=float), co, rho_c)
+
+
+def core_term_inputs(lag, cfg, ip, a_core, rho_c=CORE_TERM_RHO_C):
+    """What the diffusion solver and the records get of the core term at amplitude ``a_core``: ``fn(rho_dom)`` (the
+    exact term on the domain's rho, 0..1 of the domain), ``layer`` (its values at the outer layer's samples), ``ge``
+    (its values on the physics grid, records only), the coefficients and ``rho_c``.  All three are ``a_core`` times a
+    fixed shape, so the solver's source is affine in ``a_core``."""
+    co = core_term_coefficients(lag, cfg, ip, rho_c)
+    rmap = lag["rho_map"]
+    a = float(a_core)
+    r_edge = float(rmap.rho_edge)
+
+    def fn(rho_dom, _a=a, _co=co, _rc=float(rho_c), _re=r_edge):
+        return _a * core_term_values(np.asarray(rho_dom, dtype=float) * _re, _co, _rc)
+
+    layer = a * core_term_values(rmap.rho_of_psin(lag["layer"].psi_n), co, rho_c)
+    ge = a * core_term_values(np.asarray(lag["phys"]["rho"], dtype=float), co, rho_c)
+    return dict(fn=fn, layer=layer, ge=ge, coefficients=co, rho_c=float(rho_c), a_core=a)
+
+
 def ramp_profile(k_f, m_c, rc, s):
     '''! Self-similar loop-voltage shape f_s of the OPTIONAL ramp-up term on the diffusion cells
 
@@ -952,15 +1057,17 @@ def _domain_arrays(lag, values_ge, log=False):
     return vg, vl
 
 
-def build_solver(lag, jni_ge, ip, sigma=None, extra_jni=None):
+def build_solver(lag, jni_ge, ip, sigma=None, extra_jni=None, extra_layer=None):
     """Steady (static-geometry) :class:`.diffusion.CurrentDiffusion` on the lagged geometry with
     the conductivity of ``lag`` (or ``sigma`` on the physics grid), ``<J_NI.B>`` = ``jni_ge`` on the
     physics grid, Ip boundary ``ip`` and the lumped outer layer.  ``extra_jni`` (optional, the ramp-up
-    term): a function of the domain's rho added exactly to the domain's ``<J_NI.B>`` (zero in the outer
-    layer)."""
+    term and the core term): a function of the domain's rho added exactly to the domain's ``<J_NI.B>``;
+    ``extra_layer`` (optional, the core term): values added to the outer layer's samples (else zero there)."""
     sig_ge = lag["sigma"] if sigma is None else sigma
     sig_g, sig_l = _domain_arrays(lag, sig_ge, log=True)
     jni_g, jni_l = _domain_arrays(lag, jni_ge)
+    if extra_layer is not None:
+        jni_l = jni_l + np.asarray(extra_layer, dtype=float)
     rho_g = lag["geom"].rho
     lx = lag["layer"].psi_n
     jni = (rho_g, jni_g)
@@ -1012,6 +1119,16 @@ def assemble(lag, kin, src, params, cfg, ip):
                 amplitude_fraction_of_ip=a,
             ))
     jni_ge = jbs + jcd + jcorr
+    a_core = core_amplitude(p)
+    core_in = None
+    if a_core != 0.0:
+        # the OPTIONAL core term (core_term_inputs): to the solver as an exact function of its rho and exact values at
+        # the outer layer's samples, never through the table (jni_ge holds the other sources only)
+        core_in = core_term_inputs(lag, cfg, ipv, a_core)
+        has_corr = True
+        corr_shapes.append(dict(core_term=True, lobes=[CORE_TERM_LOBE], rho_c=core_in["rho_c"],
+                                positive_peak_rho_tor=0.0, shape=CORE_TERM_SHAPE, amplitude_fraction_of_ip=a_core,
+                                solver_input="exact function of the domain's rho and of the outer layer's rho"))
     rf = CurrentState.uniform_faces(cfg.n_cells)
     s_ramp = ramp_rate(p)
     ramp = pre_floor = None
@@ -1027,9 +1144,18 @@ def assemble(lag, kin, src, params, cfg, ip):
         else:
             ramp = ramp_term(sol_m, st_m, rf, s_ramp, lag, cfg, ipv)
     ramp_fn = None if ramp is None else ramp["fn"]
-    if ramp_fn is not None:
+    core_fn = None if core_in is None else core_in["fn"]
+    if ramp_fn is not None or core_fn is not None:
         has_corr = True
-        sol = build_solver(lag, jni_ge, ipv, extra_jni=ramp_fn)
+        if core_fn is None:
+            extra = ramp_fn
+        elif ramp_fn is None:
+            extra = core_fn
+        else:
+            def extra(rho, _a=core_fn, _b=ramp_fn):
+                return _a(rho) + _b(rho)
+        sol = build_solver(lag, jni_ge, ipv, extra_jni=extra,
+                           extra_layer=None if core_in is None else core_in["layer"])
     else:
         sol = build_solver(lag, jni_ge, ipv)
     lx = layer.psi_n
@@ -1087,6 +1213,10 @@ def assemble(lag, kin, src, params, cfg, ip):
         jb[dom] = _interp(xs_c, prof["jdotb"], xq[dom])
         xqc = np.clip(xq, ge[0], ge[-1])
         jb_ni[:] = _interp(ge, jni_ge, xqc)
+        if core_in is not None:
+            # the core term exactly at the points (as the solver has it), not through the table
+            jb_ni[:] += core_in["a_core"] * core_term_values(rmap.rho_of_psin(np.clip(xq, 0.0, 1.0)),
+                                                             core_in["coefficients"], core_in["rho_c"])
         lay = ~dom
         F_k = _interp(ge, F_ge, xqc)
         g1_k = _interp(ge, ph["inv_r2"], xqc)
@@ -1121,11 +1251,18 @@ def assemble(lag, kin, src, params, cfg, ip):
     w = gc["dvol_drho"] / (2 * np.pi * gc["fpol"] ** 2) * h
     xc = np.clip(xs_c, ge[0], None)
     parts_c = dict(bootstrap=_interp(ge, jbs, xc), driven=_interp(ge, jcd, xc), correction=_interp(ge, jcorr, xc))
+    if "a_core" in p:
+        # the OPTIONAL core term, exactly as the solver has it on the cells (zero when its amplitude is zero)
+        parts_c["core_term"] = (np.asarray(core_fn(prof["rho_cells"]), dtype=float) if core_fn is not None
+                                else np.zeros_like(xc))
     if ramp_fn is not None:
         parts_c["ramp"] = np.asarray(ramp["jdotb"], dtype=float)       # the ramp-up term, exact on the cells
     parts_c["ohmic"] = prof["jdotb"] - sum(parts_c.values())
     parts_l = dict(bootstrap=_interp(ge, jbs, lx), driven=_interp(ge, jcd, lx), correction=_interp(ge, jcorr, lx),
                    ohmic=sig_l * rate_layer * layer.fpol * layer.avg_inv_r2)
+    if "a_core" in p:
+        parts_l["core_term"] = (np.asarray(core_in["layer"], dtype=float) if core_in is not None
+                                else np.zeros_like(lx))
     if ramp_fn is not None:
         parts_l["ramp"] = np.zeros_like(lx)                            # zero in the outer layer
     cur = {kk: float(layer.fpol_lcfs * (np.sum(w * parts_c[kk]) + layer.integral(layer.source_density(parts_l[kk]))))
@@ -1149,6 +1286,12 @@ def assemble(lag, kin, src, params, cfg, ip):
                p_kinetic=pk / float(p["s_press"]), pressure_factor=pressure_factor_record(p["s_press"]))
     if "physics_grid" in lag:
         out["physics_grid"] = lag["physics_grid"]
+    if "a_core" in p:
+        # the OPTIONAL core term's record (present whenever a_core is given, 0 included)
+        out["core_term"] = dict(a_core=a_core, rho_c=CORE_TERM_RHO_C, shape=CORE_TERM_SHAPE,
+                                coefficients=(None if core_in is None else list(core_in["coefficients"])),
+                                current_in_lobe_A=a_core * ipv, net_current_A=cur.get("core_term"),
+                                solver_input="exact function of the domain's rho and of the outer layer's rho")
     if ramp is not None:
         # the OPTIONAL ramp-up term's record (present whenever s_ramp is given, 0 included)
         out["ramp"] = ramp["record"]
@@ -1370,9 +1513,11 @@ def branch_flip_record(log, jacobians=None, final_core=None):
 
 # ============================================================== the corrections' effect on the core (recording only)
 def zero_corrections(params):
-    """``params`` (full) with every current-correction amplitude set to zero."""
+    """``params`` (full) with every current-correction amplitude set to zero (the core term's too, when given)."""
     p = full_params(params)
     p["a_corr"] = tuple(0.0 for _ in p["a_corr"])
+    if "a_core" in p:
+        p["a_core"] = 0.0
     return p
 
 
@@ -1405,7 +1550,7 @@ def correction_prior_record(amplitudes, prior_sigmas, level=CORRECTION_PRIOR_FLA
                      "provisional")
 
 
-def correction_core_effect(lag, asm, asm0, cfg, prior_sigmas, how):
+def correction_core_effect(lag, asm, asm0, cfg, prior_sigmas, how, core_prior_sigma=None):
     """What the current corrections do to the core of one result (a RECORD; nothing is changed or rejected).
 
     ``asm`` is the result's assembly (with its corrections) and ``asm0`` the assembly of the same state with the
@@ -1418,8 +1563,12 @@ def correction_core_effect(lag, asm, asm0, cfg, prior_sigmas, how):
     :data:`CORRECTION_Q_RHO`.  ``flags`` lists, in plain words, every amplitude above its prior sigma and an axis
     ``<J.B>`` change above :data:`CORRECTION_AXIS_REPORT_LEVEL` of its uncorrected value -- a REPORTING level, not an
     acceptance criterion.  ``prior_flag`` (:func:`correction_prior_record`, level ``cfg.corr_prior_flag_level``)
-    records the amplitudes' prior chi^2 and a diagnostic flag; it is kept apart from ``flags`` and steers nothing."""
-    amps = [float(a) for a in full_params(asm["params"])["a_corr"]]
+    records the amplitudes' prior chi^2 and a diagnostic flag; it is kept apart from ``flags`` and steers nothing.
+    With the OPTIONAL core term (``a_core`` in the parameters) its amplitude is one more entry of ``corrections``
+    (``core_term`` True, prior sigma ``core_prior_sigma``), of the flags and of the prior flag, and ``basis`` names it;
+    ``asm0`` then has it at zero too (:func:`zero_corrections`)."""
+    pf = full_params(asm["params"])
+    amps = [float(a) for a in pf["a_corr"]]
     rc = CORRECTION_CORE_RHO
     ip = float(asm["ip"])
     i1, i0 = _enclosed_current(lag, asm, rc), _enclosed_current(lag, asm0, rc)
@@ -1440,14 +1589,32 @@ def correction_core_effect(lag, asm, asm0, cfg, prior_sigmas, how):
         if ratio is not None and ratio > 1.0:
             flags.append(f"correction dipole {k} (rho {r_pos:.2f} <-> {r_neg:.2f}): amplitude {a:+.4f} of Ip is "
                          f"{ratio:.2f} prior sigmas")
+    prior_amps, prior_sig = list(amps), list(prior_sigmas)
+    basis_core = None
+    if "a_core" in pf:
+        a = core_amplitude(pf)
+        s = core_prior_sigma
+        ratio = (abs(a) / float(s)) if (s is not None and float(s) > 0) else None
+        corr.append(dict(core_term=True, lobes=[CORE_TERM_LOBE], rho_c=CORE_TERM_RHO_C, positive_peak_rho=0.0,
+                         amplitude_fraction_of_ip=a, prior_sigma=None if s is None else float(s),
+                         ratio_to_prior_sigma=ratio))
+        if ratio is not None and ratio > 1.0:
+            flags.append(f"core term (axis lobe inside rho {CORE_TERM_RHO_C:.2f}): amplitude {a:+.4f} of Ip is "
+                         f"{ratio:.2f} prior sigmas")
+        prior_amps.append(a)
+        prior_sig.append(s)
+        basis_core = dict(shape=CORE_TERM_SHAPE, rho_c=CORE_TERM_RHO_C, zero_net_current=True,
+                          amplitude_normalization="fraction_of_ip_in_the_axis_lobe")
     d_axis = (jb1 - jb0) / jb0 if jb0 != 0.0 else float("nan")
     if not abs(d_axis) <= CORRECTION_AXIS_REPORT_LEVEL:
         flags.append(f"the corrections change the axis <J.B> by {100 * d_axis:+.1f} % (reporting level "
                      f"{100 * CORRECTION_AXIS_REPORT_LEVEL:g} %)")
+    basis = dict(form="bernstein_dipoles", degree=BERNSTEIN_DEGREE, coordinate="rho_tor_norm^2",
+                 n_dipoles=N_CORRECTIONS, zero_net_current=True, amplitude_normalization="moved_current_fraction_of_ip")
+    if basis_core is not None:
+        basis["core_term"] = basis_core
     return dict(computed=True, how=how,
-                basis=dict(form="bernstein_dipoles", degree=BERNSTEIN_DEGREE, coordinate="rho_tor_norm^2",
-                           n_dipoles=N_CORRECTIONS, zero_net_current=True,
-                           amplitude_normalization="moved_current_fraction_of_ip"),
+                basis=basis,
                 corrections=corr, ip_A=ip,
                 core_rho=rc, current_inside_core_A=dict(corrected=i1, uncorrected=i0),
                 d_current_inside_core_over_ip=(i1 - i0) / ip,
@@ -1459,11 +1626,11 @@ def correction_core_effect(lag, asm, asm0, cfg, prior_sigmas, how):
                 q_axis_model=dict(corrected=float(q1[0]), uncorrected=float(q0[0])), d_q_axis_model=float(q1[0] - q0[0]),
                 q_rho=CORRECTION_Q_RHO, q_at_rho=dict(corrected=qr1, uncorrected=qr0), d_q_at_rho=qr1 - qr0,
                 reporting_level_axis=CORRECTION_AXIS_REPORT_LEVEL, flags=flags, flagged=bool(flags),
-                prior_flag=correction_prior_record(amps, prior_sigmas, cfg.corr_prior_flag_level),
+                prior_flag=correction_prior_record(prior_amps, prior_sig, cfg.corr_prior_flag_level),
                 note="recording only: the reporting level is not an acceptance criterion")
 
 
-def steady_correction_effect(lag, asm, kin, src, cfg, prior_sigmas):
+def steady_correction_effect(lag, asm, kin, src, cfg, prior_sigmas, core_prior_sigma=None):
     """:func:`correction_core_effect` of a single-slice result (corrections in the steady state): the current model
     re-evaluated on the result's geometry with the amplitudes set to zero (the core treatment the result used: the
     q-floor state or the steady state).  A re-evaluation that fails is recorded with its reason."""
@@ -1471,15 +1638,19 @@ def steady_correction_effect(lag, asm, kin, src, cfg, prior_sigmas):
            "plain steady state) re-evaluated on the fitted equilibrium's geometry with the "
            "correction amplitudes set to zero; no new equilibrium solve")
     p = full_params(asm["params"])
-    if not any(a != 0.0 for a in p["a_corr"]):
-        return correction_core_effect(lag, asm, asm, cfg, prior_sigmas, how + " (all amplitudes are zero)")
+    if not any(a != 0.0 for a in p["a_corr"]) and core_amplitude(p) == 0.0:
+        return correction_core_effect(lag, asm, asm, cfg, prior_sigmas, how + " (all amplitudes are zero)",
+                                      core_prior_sigma)
     try:
         asm0 = assemble(lag, kin, src, zero_corrections(p), cfg, asm["ip"])
     except (ModelFailure, ValueError, RuntimeError) as exc:
+        amps, sig = list(p["a_corr"]), list(prior_sigmas)
+        if "a_core" in p:
+            amps, sig = amps + [core_amplitude(p)], sig + [core_prior_sigma]
         return dict(computed=False, how=how, reason=f"{type(exc).__name__}: {exc}"[:300],
-                    amplitudes=list(p["a_corr"]), prior_sigmas=list(prior_sigmas),
-                    prior_flag=correction_prior_record(p["a_corr"], prior_sigmas, cfg.corr_prior_flag_level))
-    return correction_core_effect(lag, asm, asm0, cfg, prior_sigmas, how)
+                    amplitudes=amps, prior_sigmas=sig,
+                    prior_flag=correction_prior_record(amps, sig, cfg.corr_prior_flag_level))
+    return correction_core_effect(lag, asm, asm0, cfg, prior_sigmas, how, core_prior_sigma)
 
 
 # ============================================================== pass-consistency loop

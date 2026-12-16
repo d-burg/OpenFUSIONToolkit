@@ -50,7 +50,17 @@ name               meaning                                     default prior / b
                    rho_tor,norm^2, ``correction_shapes``)
 ``ip_rel``         plasma-current target relative to the       no prior row (its datum is the Ip
                    measured Ip: target = Ip_meas (1 + ip_rel)  measurement row); +-0.2
+``a_core``         OPTIONAL core term: fraction of |Ip| in     N(0, 0.010); bounds 0..0.20.  Not free by
+                   the axis lobe inside rho_c 0.30, returned   default; free only with bound_handling
+                   over the whole plasma                       "active_set" (hand-set values, not approved)
 =================  ==========================================  ======================================
+
+The OPTIONAL core term (:func:`.current_model.core_term_shape`; ``a_core`` named in ``free``): its prior, bounds, first
+step and step cap (:data:`CORE_TERM_PRIOR`, :data:`CORE_TERM_BOUNDS`, :data:`CORE_TERM_STEP0`,
+:data:`CORE_TERM_MAX_STEP`) and its radius (:data:`.current_model.CORE_TERM_RHO_C`) are HAND-SET and NOT APPROVED.  Its
+start is its prior mean 0, its lower bound: it is refused with ``bound_handling="none"`` (the default fit has no rule
+for a parameter that starts on a bound) and fitted in one stage with ``"active_set"`` (module docstring, "Bound
+handling").  ``record["core_term"]`` states its value, sigma, whether it is on its bound and pinned, and the constants.
 
 The current corrections are three zero-net-current dipoles (:func:`.current_model.correction_shapes`); each
 amplitude ``a_corr_k`` is the fraction of Ip that dipole moves inward between its two lobes, and its prior
@@ -338,6 +348,18 @@ RAMP_LAGGED_RULE = (
     "diffusion operator at the first center with the term on; history before the first stored sample is not "
     "included (coverage = 1 - exp(-(t - t_first)/tau_1))")
 
+#: The OPTIONAL core term ``a_core`` (module docstring): prior (mean, sigma) in fractions of |Ip|.  HAND-SET, NOT
+#: APPROVED (the sigma equals the earlier design's provisional value; the mean 0 is the lower bound).
+CORE_TERM_PRIOR = (0.0, 0.010)
+#: Bounds of ``a_core``.  HAND-SET, NOT APPROVED: the lower bound 0 keeps the term to adding axis current; the upper
+#: one is that of the correction amplitudes.
+CORE_TERM_BOUNDS = (0.0, 0.20)
+#: First Jacobian step of ``a_core``.  HAND-SET, NOT APPROVED (no derivation).
+CORE_TERM_STEP0 = 0.004
+#: Trust cap of one LM step in ``a_core`` (used when ``FitSettings.max_step`` names no ``a_core``; the default
+#: ``max_step`` dictionary is unchanged).  HAND-SET, NOT APPROVED (the correction amplitudes' cap).
+CORE_TERM_MAX_STEP = 0.04
+
 #: Parameter specifications: prior (mean, sigma; sigma None = no prior row), bounds, initial step.
 PARAMETERS = {
     "s_pfast": dict(prior=(1.0, FAST_ION_PRESSURE_SCALE_SIGMA), bounds=(0.2, 3.0), step0=0.05, unit="1",
@@ -360,6 +382,10 @@ PARAMETERS = {
     "ip_rel": dict(prior=(None, None), bounds=(-0.2, 0.2), step0=0.002, unit="fraction of the measured Ip",
                    note="plasma-current target relative to the measured Ip; no prior row: the Ip measurement row "
                         "(its own sigma) is its datum"),
+    "a_core": dict(prior=CORE_TERM_PRIOR, bounds=CORE_TERM_BOUNDS, step0=CORE_TERM_STEP0, unit="fraction of Ip",
+                   note="OPTIONAL core term (current_model.core_term_shape): fraction of |Ip| in the axis lobe inside "
+                        "rho_c, returned over the whole plasma; not free by default; free only with bound_handling "
+                        "'active_set'; prior, bounds, step and rho_c HAND-SET, NOT APPROVED"),
 }
 
 #: How the plasma-current target of the forward solve is treated by a fit (:attr:`FitSettings.ip_target`).
@@ -489,6 +515,9 @@ class FitSettings:
             raise ValueError(f"ip_target must be one of {IP_TARGETS}")
         if self.bound_handling not in BOUND_HANDLINGS:
             raise ValueError(f"bound_handling must be one of {BOUND_HANDLINGS}")
+        if "a_core" in tuple(self.free) and self.bound_handling != "active_set":
+            raise ValueError("a_core (the core term) starts on its lower bound: it is free only with "
+                             "bound_handling='active_set'")
         if not isinstance(self.anchor_follow, bool):
             raise ValueError("anchor_follow must be True or False")
         if not 0.0 < float(self.anchor_follow_fraction) <= 1.0:
@@ -659,6 +688,8 @@ def _spec(name, settings):
 def _step_cap(name, settings):
     """The trust cap of one LM step in parameter ``name`` (keys as ``max_step``)."""
     key = "a_corr" if name.startswith("a_corr_") else name
+    if key == "a_core" and key not in settings.max_step:
+        return CORE_TERM_MAX_STEP
     return settings.max_step.get(key, FitSettings().max_step[key])
 
 
@@ -2506,6 +2537,17 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
             # bound handling (module docstring, BOUND_RECORD_RULE): at-bound / pinned record; under "active_set" the
             # conditional covariance and the degrees of freedom without the pinned parameters
             cov, sig, chi = _bounds_record(rec, names, th_b, lo, hi, settings, center, J, model, cov, sig, chi)
+        if "a_core" in names:
+            # the OPTIONAL core term (module docstring): its value, sigma, bound and constants (a record only)
+            jc = names.index("a_core")
+            bp = ((rec.get("bounds") or {}).get("parameters") or {}).get("a_core") or {}
+            rec["core_term"] = dict(
+                a_core=float(th_b[jc]), sigma=(float(sig[jc]) if np.isfinite(sig[jc]) else None),
+                prior=list(model.spec("a_core", settings)["prior"]), bounds=[float(lo[jc]), float(hi[jc])],
+                at_bound=bp.get("at_bound"), pinned=bp.get("pinned"), rho_c=_cm.CORE_TERM_RHO_C,
+                step0=model.spec("a_core", settings)["step0"], max_step=float(cap[jc]), shape=_cm.CORE_TERM_SHAPE,
+                note="sigma None when pinned on a bound (one-sided posterior; record['bounds']); prior, bounds, step "
+                     "and rho_c are hand-set and not approved")
         par = model.to_params(center["theta"] if center is not None else th, names, base)
         if rec.get("ramp") is not None and rec["ramp"].get("choice") != "off":
             # the ramp-up term at the returned center (a record)
@@ -3373,8 +3415,10 @@ def _correction_effect_record(center, kin, src, cfg, settings):
     if not {"params", "ip"} <= set(center["res"].assembly):
         return dict(computed=False, reason="the center's assembly carries no parameters or Ip target")
     try:
+        core_sig = _spec("a_core", settings)["prior"][1] if "a_core" in _cm.full_params(
+            center["res"].assembly["params"]) else None
         return _cm.steady_correction_effect(center["res"].lag, center["res"].assembly, kin, src, cfg,
-                                            correction_prior_sigmas(settings))
+                                            correction_prior_sigmas(settings), core_sig)
     except RECORD_ERRORS as exc:          # a numerical failure of the steady re-evaluation; other errors raise
         return dict(computed=False, reason=f"{type(exc).__name__}: {exc}"[:300])
 

@@ -99,6 +99,28 @@ dip next to the axis; the full rise of (i) where a strong off-axis source carrie
   (``w`` the fraction of the cell inside the region; 1 or 0 exactly for a cell wholly inside or outside), so the
   state is continuous in ``rho_inv`` and converges with the grid instead of stepping with it.
 
+OPTIONAL smooth edge of the cap (``edge``, :data:`FLOOR_EDGES`; ``"sharp"`` by default, the rule above bit for bit).
+The sharp cap has a corner at ``rho_inv`` (the conductivity's slope jumps from 0 to sigma'), which puts a kink in
+``<J.B>``.  ``"smooth"``: the same cell formula with ``w`` the exact CELL AVERAGE of a C^1 window
+
+.. code-block:: text
+
+    W(rho) = 1                                  rho <= rho_inv
+           = 1 - S((rho - rho_inv) / delta)     rho_inv < rho < rho_inv + delta,   S(s) = 3 s^2 - 2 s^3          (F3)
+           = 0                                  rho >= rho_inv + delta
+    delta  = min(FLOOR_EDGE_WIDTH * rho_inv, rho_edge - rho_inv)
+
+so pointwise ``sigma_s = W sigma(rho_inv) + (1 - W) sigma``: inside ``rho_inv`` exactly the sharp cap; in the band a
+convex combination of the plain conductivity and the cap -- never above the larger of the two, so no overshoot above
+the cap where the conductivity falls outward (and none below the plain value), monotone where the conductivity is
+monotone (``sigma_s' = -S'/delta (sigma(rho_inv) - sigma) + (1 - W) sigma'``, both terms of one sign), C^1 at both
+band ends (``W' = 0`` there).  ``delta -> 0`` gives the overlap weights, i.e. the sharp cap.  :data:`FLOOR_EDGE_WIDTH`
+is HAND-SET (the number of FUSE's sawtooth smoothing width ``rho/4``, without its cap; no derivation), not approved.
+The band raises the conductivity OUTSIDE ``rho_inv`` (towards the cap), so the region search (unchanged: scan and
+bisection of ``rho_inv`` on the criterion q >= floor on every face) meets the floor at a smaller ``rho_inv`` than the
+sharp cap, and the face where q reaches the floor need not be at ``rho_inv``: the record gives ``q`` at ``rho_inv``
+and the minimum of q in ``[0, rho_inv + delta]`` with its rho.  Defined for a region from the axis only.
+
 ``rule="grid"`` (an argument of :func:`resistive_floor_steady` only, for comparison) is FUSE's grid rule: the radius
 snapped to a grid face (the first face whose steady state meets the floor) and the region always starting at the
 axis.
@@ -136,6 +158,10 @@ __all__ = [
     "face_q",
     "ResistiveFloor",
     "FLOOR_MIXINGS",
+    "FLOOR_EDGES",
+    "FLOOR_EDGE_WIDTH",
+    "edge_window",
+    "edge_width",
     "mix_in_region",
     "resistive_floor_steady",
 ]
@@ -159,6 +185,13 @@ RESISTIVE_FLOOR_RULES = ("continuous", "grid")
 #: resistivity alone), ``"tapered"`` (weight ``(1 - (rho / rho_inv)^2)^2``, cell-averaged; a hand-chosen shape with no
 #: derivation) or ``"complete"`` (weight 1 inside the region, the overlap for the cut cell).
 FLOOR_MIXINGS = ("none", "tapered", "complete")
+#: Edge of the floor's conductivity cap (module docstring, eq. F3): ``"sharp"`` (default; the overlap-weighted cut cell)
+#: or ``"smooth"`` (the cell averages of the C^1 window of eq. F3).
+FLOOR_EDGES = ("sharp", "smooth")
+#: Width of the smooth edge's band as a fraction of ``rho_inv`` (eq. F3; ``edge="smooth"`` only).  HAND-SET, NOT
+#: APPROVED: the number of FUSE's sawtooth smoothing width (``rho/4``, there with a cap of 0.05 that is not taken); no
+#: derivation.
+FLOOR_EDGE_WIDTH = 0.25
 #: Bisection stop of the steady-state flattening radius, in rho (0..1): round-off, not a tolerance.
 RADIUS_ROUND_OFF = 1e-14
 _RADIUS_BISECTIONS = 80     # loop bound only: the bracket is at most one cell wide, 2^-80 of it is far below round-off
@@ -253,6 +286,43 @@ def _overlap_weights(faces, r_in, r_out):
 
 
 
+def _smooth_edge_weights(faces, r_out, delta):
+    """Cell averages of the smooth edge's window (module docstring, eq. F3): 1 on ``[0, r_out]``, ``1 - S((rho - r_out)
+    / delta)`` on the band, 0 beyond; integrated exactly (``int_0^s S = s^3 - s^4/2``).  Exactly 1 for a cell wholly
+    inside ``r_out``, exactly 0 for a cell wholly beyond the band; ``delta = 0``: the overlap weights."""
+    if not delta > 0.0:
+        return _overlap_weights(faces, 0.0, r_out)
+    f = np.asarray(faces, float)
+    lo, hi = f[:-1], f[1:]
+    r, d = float(r_out), float(delta)
+    inner = np.clip(np.minimum(hi, r) - lo, 0.0, None)
+    a, b = np.clip(lo, r, r + d), np.clip(hi, r, r + d)
+    sa, sb = (a - r) / d, (b - r) / d
+
+    def G(x):            # antiderivative of S(s) = 3 s^2 - 2 s^3
+        return x ** 3 - 0.5 * x ** 4
+
+    w = (inner + (b - a) - d * (G(sb) - G(sa))) / (hi - lo)
+    w[hi <= r] = 1.0
+    w[lo >= r + d] = 0.0
+    return np.clip(w, 0.0, 1.0)
+
+
+def edge_window(rho, rho_inv, delta):
+    """The smooth edge's window ``W(rho)`` of eq. F3 at points ``rho`` (1 inside ``rho_inv``, ``1 - S`` on the band, 0
+    beyond; ``delta = 0``: the indicator of ``rho <= rho_inv``)."""
+    x = np.asarray(rho, float)
+    if not delta > 0.0:
+        return np.where(x <= rho_inv, 1.0, 0.0)
+    sv = np.clip((x - float(rho_inv)) / float(delta), 0.0, 1.0)
+    return 1.0 - (3.0 * sv ** 2 - 2.0 * sv ** 3)
+
+
+def edge_width(rho_inv, rho_edge):
+    """The smooth edge's band width ``delta = min(FLOOR_EDGE_WIDTH * rho_inv, rho_edge - rho_inv)`` (eq. F3)."""
+    return max(0.0, min(FLOOR_EDGE_WIDTH * float(rho_inv), float(rho_edge) - float(rho_inv)))
+
+
 def _tapered_weights(faces, r_out):
     """Cell averages of the tapered mixing weight ``u(rho) = (1 - (rho / r_out)^2)^2`` on ``[0, r_out]`` (0 outside),
     integrated exactly: exactly 0 for a cell with ``lo >= r_out``."""
@@ -303,7 +373,7 @@ class ResistiveFloor:
     never touched (the diffusion's ``resistivity_modifier`` acts on the domain cells only).
     """
 
-    def __init__(self, solver, q_floor, rho_inv, rho_faces, rho_inner=0.0, mixing="none"):
+    def __init__(self, solver, q_floor, rho_inv, rho_faces, rho_inner=0.0, mixing="none", edge="sharp"):
         self.solver = solver
         self.q_floor = _check_q_floor(q_floor)
         self.rho_inv = float(rho_inv)
@@ -314,10 +384,33 @@ class ResistiveFloor:
         if mixing == "tapered" and self.rho_inner != 0.0:
             raise ValueError("the tapered mixing is defined for a region from the axis only (rho_inner = 0)")
         self.mixing = mixing
+        if edge not in FLOOR_EDGES:
+            raise ValueError(f"edge must be one of {FLOOR_EDGES}")
+        if edge == "smooth" and self.rho_inner != 0.0:
+            raise ValueError("the smooth edge is defined for a region from the axis only (rho_inner = 0)")
+        self.edge = edge
+
+    def cap_weights(self, faces):
+        """The cells' weights ``w`` of the cap (``sigma_cell -> w sigma(rho_inv) + (1 - w) sigma_cell``): the overlap
+        with the region (``"sharp"``) or the cell averages of the window of eq. F3 (``"smooth"``)."""
+        if self.edge == "smooth":
+            f = np.asarray(faces, float)
+            return _smooth_edge_weights(f, self.rho_inv, edge_width(self.rho_inv, f[-1]))
+        return _overlap_weights(faces, self.rho_inner, self.rho_inv)
 
     def __call__(self, t, rho_cells, eta, state):
         r_in, r_out = self.rho_inner, self.rho_inv
         faces = np.asarray(state.rho_faces, float) if state is not None else self.rho_faces
+        if self.edge == "smooth":
+            # the smooth edge (eq. F3): the cut-cell formula with the window's cell averages
+            w = self.cap_weights(faces)
+            if not np.any(w > 0.0):
+                return eta
+            eta = np.array(eta, dtype=float)
+            s_r = float(np.asarray(self.solver.sigma_fn(t, np.array([r_out])), float).ravel()[0])
+            m = w > 0.0
+            eta[m] = 1.0 / (w[m] * s_r + (1.0 - w[m]) / eta[m])
+            return eta
         w = _overlap_weights(faces, r_in, r_out)
         if not np.any(w > 0.0):
             return eta
@@ -425,7 +518,7 @@ def _floor_effect_record(solver, st0, sol_f, st_f, r_out):
 
 
 def resistive_floor_steady(solver, rho_faces, q_floor=DEFAULT_Q_FLOOR, t=0.0, psi_boundary=0.0, rule="continuous",
-                           mixing="none"):
+                           mixing="none", edge="sharp"):
     r"""Steady state of ``solver`` with the resistive q floor (module docstring, eq. F1 and the steady-state rule).
 
     The plain steady state first.  The branch is the one of :func:`floor_region` (``rule="continuous"``, default):
@@ -461,11 +554,19 @@ def resistive_floor_steady(solver, rho_faces, q_floor=DEFAULT_Q_FLOOR, t=0.0, ps
 
     ``mixing`` (:data:`FLOOR_MIXINGS`, default ``"none"``): the mixing of the non-inductive current (eq. F2) in every
     floored steady state, the region search included; recorded as ``floor_mixing`` when not ``"none"``.
+
+    ``edge`` (:data:`FLOOR_EDGES`, default ``"sharp"``): the cap's edge (eq. F3) in every floored steady state, the
+    region search included; with ``"smooth"`` recorded as ``floor_edge`` with ``edge_width`` (delta), ``rho_band_outer_domain``,
+    ``q_at_rho_floor`` (the face q interpolated at ``rho_floor``), ``q_min_in_band`` and its
+    ``rho_q_min_in_band_domain`` (the minimum over the faces in ``[0, rho_floor + delta]``; rho of the domain); ``n_cells_flattened`` and ``n_cells_cut`` then count the
+    cells with a window weight above 0 and below 1.
     """
     if rule not in RESISTIVE_FLOOR_RULES:
         raise ValueError(f"rule must be one of {RESISTIVE_FLOOR_RULES}")
     if mixing not in FLOOR_MIXINGS:
         raise ValueError(f"mixing must be one of {FLOOR_MIXINGS}")
+    if edge not in FLOOR_EDGES:
+        raise ValueError(f"edge must be one of {FLOOR_EDGES}")
     qf = _check_q_floor(q_floor)
     rf = np.asarray(rho_faces, dtype=float)
     st0 = solver.steady_state(rf, t=t, psi_boundary=psi_boundary)
@@ -481,6 +582,8 @@ def resistive_floor_steady(solver, rho_faces, q_floor=DEFAULT_Q_FLOOR, t=0.0, ps
                d_psi_axis_cell=0.0, d_v_loop_rel=0.0, d_li3=0.0, current_moved_outside_over_ip=0.0)
     if mixing != "none":
         rec["floor_mixing"] = mixing
+    if edge != "sharp":
+        rec["floor_edge"] = edge
     if not q0[-1] >= qf:
         raise QFloorRefused(f"q = {q0[-1]:.4g} at the domain edge is below the floor q_floor = {qf:g}: the core "
                             "cannot be held at the floor")
@@ -491,7 +594,7 @@ def resistive_floor_steady(solver, rho_faces, q_floor=DEFAULT_Q_FLOOR, t=0.0, ps
             return st0, rec, solver
         st = sol = q = None
         for k in range(1, k_max + 1):
-            sol = ResistiveFloor(solver, qf, rho_inv=rf[k], rho_faces=rf, mixing=mixing).with_solver()
+            sol = ResistiveFloor(solver, qf, rho_inv=rf[k], rho_faces=rf, mixing=mixing, edge=edge).with_solver()
             st = sol.steady_state(rf, t=t, psi_boundary=psi_boundary)
             rec["n_steady_states"] += 1
             q = face_q(st, phi_b)
@@ -510,7 +613,8 @@ def resistive_floor_steady(solver, rho_faces, q_floor=DEFAULT_Q_FLOOR, t=0.0, ps
         branch = "axis"
 
         def ev(r):
-            s_ = ResistiveFloor(solver, qf, rho_inv=r, rho_inner=r_in, rho_faces=rf, mixing=mixing).with_solver()
+            s_ = ResistiveFloor(solver, qf, rho_inv=r, rho_inner=r_in, rho_faces=rf, mixing=mixing,
+                                edge=edge).with_solver()
             st_ = s_.steady_state(rf, t=t, psi_boundary=psi_boundary)
             rec["n_steady_states"] += 1
             q_ = face_q(st_, phi_b)
@@ -539,7 +643,16 @@ def resistive_floor_steady(solver, rho_faces, q_floor=DEFAULT_Q_FLOOR, t=0.0, ps
             r_use = hi
         st, sol, q = best
     rc = 0.5 * (rf[1:] + rf[:-1])
-    w = _overlap_weights(rf, r_in, r_use)
+    if edge == "smooth":
+        dlt = edge_width(r_use, rf[-1])
+        w = _smooth_edge_weights(rf, r_use, dlt)
+        band = (rf <= r_use + dlt) & np.isfinite(q)
+        jb = int(np.flatnonzero(band)[np.argmin(q[band])])
+        rec.update(edge_width=float(dlt), rho_band_outer_domain=float(r_use + dlt),
+                   q_at_rho_floor=float(np.interp(r_use, rf, q)), q_min_in_band=float(q[jb]),
+                   rho_q_min_in_band_domain=float(rf[jb]))
+    else:
+        w = _overlap_weights(rf, r_in, r_use)
     sig = np.asarray(solver.sigma_fn(t, np.array([rc[0], r_use])), float)
     j1 = int(np.argmin(np.where(np.isfinite(q), q, np.inf)))
     rec.update(acted=True, floor_branch=branch, n_cells_flattened=int(np.count_nonzero(w > 0.0)),
@@ -552,4 +665,6 @@ def resistive_floor_steady(solver, rho_faces, q_floor=DEFAULT_Q_FLOOR, t=0.0, ps
     st.meta = dict(st.meta or {}, q_floor=dict(q_floor=qf, form="resistive", rule=rule, branch=branch, acted=True,
                                                rho_floor=float(r_use), rho_floor_inner=float(r_in),
                                                q_floor_met=rec["q_floor_met"]))
+    if edge != "sharp":
+        st.meta["q_floor"]["edge"] = edge
     return st, rec, sol

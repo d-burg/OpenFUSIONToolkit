@@ -48,6 +48,8 @@ Physics (all in Python, iterated with the geometry):
     that center's Jacobian columns, trials and noise solves (:func:`open_gate_hold`; :mod:`.fit`, "Floor
     gate"); every assembly records the branch used and the unfloored corrected state's q_min
     (``core["floor_gate"]``);
+    OPTIONAL smooth edge of the cap (:attr:`CurrentModelSettings.floor_edge`; ``"sharp"`` by default): the C^1
+    window of :mod:`.sawtooth` eq. F3 instead of the corner at the flattening radius;
   - ``"none"``: the plain steady state, q unconstrained.
 
   Every assembly records the treatment, ``q_floor``, whether the floor acted, the
@@ -497,6 +499,9 @@ class CurrentModelSettings:
     # OPTIONAL gate of the floor on the corrected state (FLOOR_GATES; module docstring): "model" (default) or
     # "corrected"; needs core_relaxation "q_floor"; left out of as_dict when "model"
     floor_gate: str = "model"
+    # OPTIONAL smooth edge of the floor's conductivity cap (sawtooth.FLOOR_EDGES, eq. F3): "sharp" (default) or
+    # "smooth"; needs core_relaxation "q_floor"; left out of as_dict when "sharp"
+    floor_edge: str = "sharp"
     corr_prior_flag_level: float = CORRECTION_PRIOR_FLAG_LEVEL   # diagnostic flag level of the corrections' prior
     #                                                              chi^2 (correction_prior_record; steers nothing)
     profile_points: Optional[int] = None  # one point count N for the grids of PROFILE_POINT_GRIDS (None: each grid
@@ -523,6 +528,10 @@ class CurrentModelSettings:
             raise ValueError(f"floor_gate must be one of {FLOOR_GATES}")
         if self.floor_gate != "model" and self.core_relaxation != "q_floor":
             raise ValueError("floor_gate gates the q floor: it needs core_relaxation 'q_floor'")
+        if self.floor_edge not in _saw.FLOOR_EDGES:
+            raise ValueError(f"floor_edge must be one of {_saw.FLOOR_EDGES}")
+        if self.floor_edge != "sharp" and self.core_relaxation != "q_floor":
+            raise ValueError("floor_edge is the edge of the q floor's cap: it needs core_relaxation 'q_floor'")
         qf = float(self.q_floor)
         if not (np.isfinite(qf) and qf > 0.0):
             raise ValueError("q_floor must be finite and > 0")
@@ -563,6 +572,8 @@ class CurrentModelSettings:
             d.pop("floor_mixing", None)          # likewise
         if d.get("floor_gate") == "model":
             d.pop("floor_gate", None)            # likewise
+        if d.get("floor_edge") == "sharp":
+            d.pop("floor_edge", None)            # likewise
         if self.knots is None:
             d["knots"] = dict(generated_per_pass=True, **self.knot_settings.as_dict())
         else:
@@ -1179,7 +1190,8 @@ def assemble(lag, kin, src, params, cfg, ip):
         st_m = sol_m.steady_state(rf)
         if cfg.core_relaxation == "q_floor":
             st_f, floor_rec, sol_f_used = _saw.resistive_floor_steady(sol_m, rf, cfg.q_floor,
-                                                                        mixing=cfg.floor_mixing)
+                                                                        mixing=cfg.floor_mixing,
+                                                                        **_floor_edge_kw(cfg))
             pre_floor = (sol_m, st_m, st_f, floor_rec, sol_f_used)
             if gate_held == "closed":
                 # the gate holds the floor off: the term from the plain model state (the floor does not act)
@@ -1218,7 +1230,8 @@ def assemble(lag, kin, src, params, cfg, ip):
             sol_m = build_solver(lag, jbs + jcd, ipv)
             st_m = sol_m.steady_state(rf)
             st_f, floor_rec, sol_f_used = _saw.resistive_floor_steady(sol_m, rf, cfg.q_floor,
-                                                                        mixing=cfg.floor_mixing)
+                                                                        mixing=cfg.floor_mixing,
+                                                                        **_floor_edge_kw(cfg))
         state = st_f
         if has_corr:
             st_c = sol.steady_state(rf)
@@ -1396,6 +1409,12 @@ def assemble(lag, kin, src, params, cfg, ip):
 #: the gate closed it (a record only).
 GATE_MODEL_RULE_KEYS = ("floor_branch", "rho_floor", "q_min_after", "q_axis_after", "q_floor_met", "n_cells_flattened",
                         "n_steady_states")
+
+
+def _floor_edge_kw(cfg):
+    """The floor's ``edge`` argument where it is not the default (so the default call is unchanged)."""
+    e = getattr(cfg, "floor_edge", "sharp")
+    return {} if e == "sharp" else dict(edge=e)
 
 
 def _gated_floor_record(rec):

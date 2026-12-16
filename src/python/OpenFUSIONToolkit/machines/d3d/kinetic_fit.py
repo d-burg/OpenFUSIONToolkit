@@ -1849,7 +1849,8 @@ def _check_oft_env(oft_env, nthreads):
 def fit_kinetic_slice(discharge_file, t, *, mesh, export_mesh=None, beam_description=None, ida_lite=None, profile_source="ida_lite",
                       profile_tree=None, fast_ion_source="classical_slowing_down", out_dir=None, setup_only=False, on_refusal="raise",
                       write_gfile="converged", fit_settings=None, beam_time_axis=None, ida_lite_time_unit="ms",
-                      label=None, oft_env=None, export_rescore=True, core_mode=False, floor_gate="model", **overrides):
+                      label=None, oft_env=None, export_rescore=True, core_mode=False, floor_gate="model", floor_edge="sharp",
+                      **overrides):
     '''Kinetic reconstruction of the slice ``t`` of a discharge file, with the stated defaults
     :data:`.kinetic_defaults.KINETIC_DEFAULTS` (any of them replaced by a keyword of the same name).
 
@@ -1948,6 +1949,9 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, export_mesh=None, beam_descrip
     @param floor_gate ``"model"`` (default): the q floor's branch from the model state.  ``"corrected"``: the NON-DEFAULT
     gate of the floor on the corrected state (``kinetic.current_model.CurrentModelSettings.floor_gate``), applied to
     the model settings (with ``core_mode`` as well); recorded as ``record["floor_options"]``
+    @param floor_edge ``"sharp"`` (default): the q floor's conductivity cap with its corner.  ``"smooth"``: the
+    NON-DEFAULT smooth edge (``kinetic.current_model.CurrentModelSettings.floor_edge``, ``kinetic.sawtooth`` eq. F3);
+    applied and recorded as ``floor_gate``
     @param beam_time_axis Unit of the beam power nodes' time dimension (e.g. ``"ms"``; None: the stored unit, or
     when the file states none the module's :data:`.fetch.BEAM_TIME_UNIT`, recorded as stated by the module and taken
     only when the slice time lies inside the node's time range); a stated unit wins over the module's
@@ -2068,7 +2072,7 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, export_mesh=None, beam_descrip
             out = _run(discharge_file, t, mesh, ida_lite, beam_description, vals, rec, stage, gpath, setup_only,
                        fit_settings, beam_time_axis, ida_lite_time_unit, label, out_dir, write_gfile, paths,
                        profile_source, profile_tree, fast_ion_source, export_mesh if export_on else None, oft_env,
-                       bool(export_rescore), bool(core_mode), dict(floor_gate=floor_gate))
+                       bool(export_rescore), bool(core_mode), dict(floor_gate=floor_gate, floor_edge=floor_edge))
             return finish(**out)
     except ValueError as exc:
         rec["refusal"] = {"class": type(exc).__name__, "message": str(exc), "stage": stage[0]}

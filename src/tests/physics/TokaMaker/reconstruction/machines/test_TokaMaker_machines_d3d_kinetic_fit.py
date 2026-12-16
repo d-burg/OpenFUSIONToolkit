@@ -875,7 +875,7 @@ def test_nr_nz_of_the_written_gfile(tmp_path, device, fake_fit):
     assert fake_fit[-1] == {"nr": 129, "nz": 257, "lcfs_pad": 1e-4, "truncate_eq": True}
     # the record's q profile is on the file's psi_N grid: nr points (checked in test_q_profile_on_the_file_grid)
     assert [f.record["q_profile"]["n"] for f in (a, b, c)] == [257, 65, 129]
-    keys = ("front_end.values.nr", "front_end.values.nz", "front_end.overrides", "eqdsk", "q_profile", "pfile")
+    keys = ("front_end.values.nr", "front_end.values.nz", "front_end.overrides", "eqdsk", "q_profile", "q_reported", "pfile")
     # the p-file is on the g-file's psi_N column: nr points
     assert [f.record["pfile"]["psi_n"]["n"] for f in (a, b, c)] == [257, 65, 129]
     ra, rb, rc = (_without(f.record, keys, tmp_path / n) for f, n in ((a, "a"), (b, "b"), (c, "c")))
@@ -1740,7 +1740,7 @@ def test_export_on_makes_the_export_the_written_equilibrium(tmp_path, device, fa
     assert fit.record["eqdsk"]["path"] == str(out / d3d.FIT_MESH_GFILE)
     json.dumps(d3d.kinetic_fit.jsonable(fit.record))
     off = d3d.fit_kinetic_slice(path, T, out_dir=str(tmp_path / "off"), **inputs(tmp_path))
-    keys = ("export", "eqdsk.path", "eqdsk.file", "pfile.equilibrium", "pfile.psi_n.equilibrium")
+    keys = ("export", "eqdsk.path", "eqdsk.file", "pfile.equilibrium", "pfile.psi_n.equilibrium", "q_reported")
     assert _without(fit.record, keys, out) == _without(off.record, keys, tmp_path / "off")
     o4 = tmp_path / "o4"
     d3d.fit_kinetic_slice(path, T, out_dir=str(o4), export_order=4, order=3, **ins)

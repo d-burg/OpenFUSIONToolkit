@@ -129,8 +129,8 @@ def test_continuous_radius_lands_q_min_on_the_floor_between_faces():
     st0 = sol.steady_state(rf)
     st, rec, s2 = SAW.resistive_floor_steady(sol, rf, 1.0)
     assert rec["floor_rule"] == "continuous" and rec["floor_branch"] == "axis" and rec["acted"]
-    assert rec["q_floor_met"] and 0.0 <= rec["q_min_after"] - 1.0 <= Q_LAND
-    assert np.min(_fq(s2, st)) == rec["q_min_after"] and rec["rho_floor_inner"] == 0.0
+    assert rec["q_floor_met_floored_uncorrected"] and 0.0 <= rec["q_min_floored_uncorrected"] - 1.0 <= Q_LAND
+    assert np.min(_fq(s2, st)) == rec["q_min_floored_uncorrected"] and rec["rho_floor_inner"] == 0.0
     r = rec["rho_floor"]
     assert not np.any(rf == r) and 0.0 < r < 1.0 and rec["n_cells_cut"] == 1
     assert rec["n_cells_flattened"] == int(np.count_nonzero(rf[:-1] < r))
@@ -139,7 +139,7 @@ def test_continuous_radius_lands_q_min_on_the_floor_between_faces():
     assert st.psi_boundary == st0.psi_boundary
     # the grid rule (FUSE's, comparison) snaps the radius to a face and lands above the floor by up to one face's step
     _, rec_g, _ = SAW.resistive_floor_steady(sol, rf, 1.0, rule="grid")
-    assert rec_g["rho_floor"] in rf and rec_g["q_min_after"] >= rec["q_min_after"]
+    assert rec_g["rho_floor"] in rf and rec_g["q_min_floored_uncorrected"] >= rec["q_min_floored_uncorrected"]
     with pytest.raises(ValueError, match="rule"):
         SAW.resistive_floor_steady(sol, rf, 1.0, rule="face")
 
@@ -176,8 +176,8 @@ def test_radius_and_q0_converge_with_the_grid():
     out = {n: SAW.resistive_floor_steady(sol, CurrentState.uniform_faces(n), 1.0)[1] for n in (50, 100, 200, 400)}
     r = {n: out[n]["rho_floor"] for n in out}
     assert abs(r[50] - r[100]) >= abs(r[100] - r[200]) >= abs(r[200] - r[400])
-    assert abs(out[100]["q_axis_after"] - out[400]["q_axis_after"]) <= 1e-3
-    assert all(out[n]["q_floor_met"] and 0.0 <= out[n]["q_min_after"] - 1.0 <= Q_LAND for n in out)
+    assert abs(out[100]["q_axis_floored_uncorrected"] - out[400]["q_axis_floored_uncorrected"]) <= 1e-3
+    assert all(out[n]["q_floor_met_floored_uncorrected"] and 0.0 <= out[n]["q_min_floored_uncorrected"] - 1.0 <= Q_LAND for n in out)
 
 
 def test_radius_and_q0_move_continuously_with_the_level():
@@ -188,11 +188,11 @@ def test_radius_and_q0_move_continuously_with_the_level():
     levels = np.linspace(0.95, 1.05, 41)
     recs = [SAW.resistive_floor_steady(sol, rf, float(lv))[1] for lv in levels]
     r = np.array([x["rho_floor"] for x in recs])
-    q0 = np.array([x["q_axis_after"] for x in recs])
+    q0 = np.array([x["q_axis_floored_uncorrected"] for x in recs])
     assert np.all(np.diff(r) > 0) and np.all(np.diff(q0) > 0)
     assert np.max(np.diff(r)) <= 0.5 * (rf[1] - rf[0])
     for lv, x in zip(levels, recs):
-        assert x["q_floor_met"] and 0.0 <= x["q_min_after"] - lv <= Q_LAND
+        assert x["q_floor_met_floored_uncorrected"] and 0.0 <= x["q_min_floored_uncorrected"] - lv <= Q_LAND
 
 
 def test_floor_region_branches_on_the_model_q():
@@ -230,14 +230,14 @@ def test_branch_b_off_axis_minimum_only_leaves_the_state_unchanged_and_records_i
     assert q[0] > 1.0 and q.min() < 1.0 < q[-1]
     st, rec, s2 = SAW.resistive_floor_steady(sol, rf, 1.0)
     assert s2 is sol and rec["floor_branch"] == "off_axis" and rec["acted"] is False
-    assert rec["q_floor_met"] is False and rec["rho_floor"] is None and rec["n_cells_flattened"] == 0
+    assert rec["q_floor_met_floored_uncorrected"] is False and rec["rho_floor"] is None and rec["n_cells_flattened"] == 0
     np.testing.assert_array_equal(st.psi, st0.psi)
     assert [c["direction"] for c in rec["rho_floor_crossings"]] == ["down", "up"]
-    assert rec["q_axis_after"] == rec["q_axis_before"] == q[0] and rec["q_min_after"] == q.min()
+    assert rec["q_axis_floored_uncorrected"] == rec["q_axis_before"] == q[0] and rec["q_min_floored_uncorrected"] == q.min()
     # FUSE's rule (from the axis, here the grid rule kept for comparison) raises q0 on the same state: what branch (b)
     # avoids
     _, rec_g, _ = SAW.resistive_floor_steady(sol, rf, 1.0, rule="grid")
-    assert rec_g["acted"] and rec_g["q_axis_after"] > rec_g["q_axis_before"]
+    assert rec_g["acted"] and rec_g["q_axis_floored_uncorrected"] > rec_g["q_axis_before"]
 
 
 def test_branch_c_q_above_the_floor_everywhere_changes_nothing():
@@ -245,7 +245,7 @@ def test_branch_c_q_above_the_floor_everywhere_changes_nothing():
     rf = CurrentState.uniform_faces(100)
     st0 = sol.steady_state(rf)
     st, rec, s2 = SAW.resistive_floor_steady(sol, rf, 1.0)
-    assert s2 is sol and rec["floor_branch"] == "none" and rec["acted"] is False and rec["q_floor_met"]
+    assert s2 is sol and rec["floor_branch"] == "none" and rec["acted"] is False and rec["q_floor_met_floored_uncorrected"]
     np.testing.assert_array_equal(st.psi, st0.psi)
     assert rec["d_v_loop_rel"] == 0.0 and rec["d_li3"] == 0.0 and rec["current_moved_outside_over_ip"] == 0.0
 
@@ -264,7 +264,7 @@ def test_the_floor_records_its_effect_against_the_same_model_without_it():
     assert rec["d_li3"] == pytest.approx(p1["li3"] - p0["li3"], rel=1e-12)
     moved = (np.interp(rec["rho_floor"], rf, p0["I_enclosed"]) - np.interp(rec["rho_floor"], rf, p1["I_enclosed"]))
     assert rec["current_moved_outside_over_ip"] == pytest.approx(moved / p0["ip"], rel=1e-12)
-    assert rec["q_axis_after"] == pytest.approx(_fq(s2, st)[0], rel=1e-15)
+    assert rec["q_axis_floored_uncorrected"] == pytest.approx(_fq(s2, st)[0], rel=1e-15)
     # the assembly's core record carries them, the floor-effect record reads them, with the achieved q of a solve
     core = dict(rec, q_axis_model=1.02, q_min_model=0.99)
     q_check = dict(axis=dict(q0_eq=1.03))
@@ -286,12 +286,12 @@ def test_default_rule_lowers_the_axis_current_and_its_face_q_and_meta_are_consis
     st, rec, s2 = SAW.resistive_floor_steady(sol, rf, 1.0)
     p0, p1 = sol.profiles(st0), s2.profiles(st)
     assert rec["floor_rule"] == "continuous" and rec["acted"] and rec["floor_branch"] == "axis"
-    assert p1["jdotb"][0] < p0["jdotb"][0] and rec["q_min_after"] > rec["q_min_before"]
+    assert p1["jdotb"][0] < p0["jdotb"][0] and rec["q_min_floored_uncorrected"] > rec["q_min_before"]
     np.testing.assert_allclose(_fq(s2, st), p1["q"], rtol=1e-12)
     m = st.meta["q_floor"]
     assert m["rho_floor"] == rec["rho_floor"] and m["rho_floor_inner"] == rec["rho_floor_inner"] == 0.0
     assert m["form"] == "resistive" and m["rule"] == "continuous" and m["branch"] == "axis" and m["acted"] is True
-    assert m["q_floor"] == 1.0 and m["q_floor_met"] is rec["q_floor_met"] is (ip == IP_MET)
+    assert m["q_floor"] == 1.0 and m["q_floor_met_floored_uncorrected"] is rec["q_floor_met_floored_uncorrected"] is (ip == IP_MET)
     assert rec["floor_effect_computed"] is True
 
 
@@ -302,7 +302,7 @@ def test_default_rule_not_met_keeps_the_outermost_crossing_with_q_min_below_the_
     q0 = _fq(sol, st0)
     st, rec, s2 = SAW.resistive_floor_steady(sol, rf, 1.0)
     up = [c["rho"] for c in SAW.floor_crossings(rf, q0, 1.0) if c["direction"] == "up"][-1]
-    assert rec["q_floor_met"] is False and rec["q_min_after"] < 1.0 and np.min(_fq(s2, st)) < 1.0
+    assert rec["q_floor_met_floored_uncorrected"] is False and rec["q_min_floored_uncorrected"] < 1.0 and np.min(_fq(s2, st)) < 1.0
     assert rec["rho_floor"] == up and rec["floor_branch"] == "axis"
 
 
@@ -313,9 +313,9 @@ def test_assembled_default_state_lands_q_min_on_the_floor_where_met():
     for qf in (0.95, 1.0):                 # the plain model axis q here is ~0.905
         a = CM.assemble(lag, kin, src, {}, CM.CurrentModelSettings(r0=GEO.R0, q_floor=qf), IP_MET)
         c = a["core"]
-        assert c["acted"] and c["q_floor_met"] is True and c["floor_branch"] == "axis"
-        assert 0.0 <= c["q_min_after"] - qf <= Q_LAND
-        assert c["q_min_model"] == pytest.approx(c["q_min_after"], rel=1e-12)
+        assert c["acted"] and c["q_floor_met_floored_uncorrected"] is True and c["floor_branch"] == "axis"
+        assert 0.0 <= c["q_min_floored_uncorrected"] - qf <= Q_LAND
+        assert c["q_min_model"] == pytest.approx(c["q_min_floored_uncorrected"], rel=1e-12)
 
 
 # ====================================================================== branch-flip record (record only)

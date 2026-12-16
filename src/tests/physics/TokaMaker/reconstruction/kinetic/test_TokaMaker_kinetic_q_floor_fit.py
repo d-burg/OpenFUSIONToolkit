@@ -187,7 +187,7 @@ def test_floor_records_cannot_change_a_default_path_fit(monkeypatch):
     assert ref.record["core"]["floor_branch"] == "axis" and ref.record["core"]["acted"]
     assert ref.record["core"]["floor_effect_computed"] is True
     # the fit's own center lands q_min on the floor (the floored model state, before the corrections)
-    assert ref.record["core"]["q_floor_met"] is True and 0.0 <= ref.record["core"]["q_min_after"] - 1.0 <= Q_LAND
+    assert ref.record["core"]["q_floor_met_floored_uncorrected"] is True and 0.0 <= ref.record["core"]["q_min_floored_uncorrected"] - 1.0 <= Q_LAND
     assert len(ref.theta) == 3 and np.any(ref.theta != 0.0)
 
     def raising(*a, **k):
@@ -195,7 +195,7 @@ def test_floor_records_cannot_change_a_default_path_fit(monkeypatch):
 
     junk = dict.fromkeys(SAW.FLOOR_EFFECT_KEYS, -99.0)
     for name, fe, fer, err in (
-            ("effect garbage", lambda *a, **k: dict(acted=False, rho_floor=None, q_floor_met=False), None, KeyError),
+            ("effect garbage", lambda *a, **k: dict(acted=False, rho_floor=None, q_floor_met_floored_uncorrected=False), None, KeyError),
             ("effect not a dict", lambda *a, **k: 7, None, TypeError),
             ("end record raising", None, raising, RuntimeError)):
         with monkeypatch.context() as mp:

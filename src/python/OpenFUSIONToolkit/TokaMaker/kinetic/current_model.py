@@ -33,8 +33,8 @@ Physics (all in Python, iterated with the geometry):
     act and the record says so (the branches depend on the model state's q only).  The current
     stays continuous (no jump at the edges), Ip is the steady state's own, q_min ends AT the floor and
     q0 above it (the non-inductive current inside is left hollow) -- or q_min below the floor where
-    even the plain state's outermost crossing does not reach it (recorded as ``q_floor_met``).  A
-    state whose q at the domain edge is below the floor is refused.  The current corrections are added
+    even the plain state's outermost crossing does not reach it (recorded as ``q_floor_met_floored_uncorrected``:
+    the floor's own state, before the corrections).  A state whose q at the domain edge is below the floor is refused.  The current corrections are added
     AFTER the floor, as their steady response with the plain resistivity (the steady state with them
     among the sources minus the one without), so the floor never cancels them and the fit may pull q
     below the floor where the data demand it; where the floor does not act the state is the steady
@@ -1385,6 +1385,14 @@ def _floor_edge_kw(cfg):
     return {} if e == "sharp" else dict(edge=e)
 
 
+#: What the ``*_floored_uncorrected`` entries of the core record are (recorded with them).
+FLOORED_UNCORRECTED_NOTE = ("q_min_floored_uncorrected, rho_q_min_floored_uncorrected, q_axis_floored_uncorrected and "
+                            "q_floor_met_floored_uncorrected are the q floor's own state: the model sources (bootstrap "
+                            "+ driven) with the floor, BEFORE the fitted corrections and the core term are added -- a "
+                            "starting state, not the solved q.  The solved state's q is q_min_model / q_axis_model "
+                            "here and record['q_reported'] (the exported equilibrium) in the front end's record")
+
+
 def core_record(floor_rec, cfg, q_model, rho_tor, rho_edge):
     """The core-treatment record of an assembly (``assembly["core"]``; a record only): the treatment, ``q_floor``,
     whether the floor acted, the floor (flattening) radius in rho_tor,norm (``rho_floor``;
@@ -1401,7 +1409,7 @@ def core_record(floor_rec, cfg, q_model, rho_tor, rho_edge):
         rec["rho_floor_domain"] = rec["rho_floor"]
         if rec.get("rho_floor_inner") is not None:
             rec["rho_floor_inner_domain"] = rec["rho_floor_inner"]
-        for k in ("rho_floor", "rho_floor_inner", "rho_q_min_before", "rho_q_min_after"):
+        for k in ("rho_floor", "rho_floor_inner", "rho_q_min_before", "rho_q_min_floored_uncorrected"):
             if rec.get(k) is not None:
                 rec[k] = float(rec[k]) * float(rho_edge)
         if rec.get("rho_floor_crossings"):
@@ -1416,6 +1424,8 @@ def core_record(floor_rec, cfg, q_model, rho_tor, rho_edge):
         if rec.get("q_floor") is not None:
             rec["q_min_model_minus_floor"] = float(q[j] - rec["q_floor"])
             rec["q_axis_model_minus_floor"] = float(q[0] - rec["q_floor"])
+        if rec.get("q_floor") is not None:
+            rec["floored_uncorrected_note"] = FLOORED_UNCORRECTED_NOTE
         if rec.get("acted") and rec.get("q_floor") is not None:
             # a record only (no gate): the region is decided on the plain MODEL state (bootstrap + driven, no
             # corrections), so the floor (and the mixing) can act while the final, corrected state has no q at the
@@ -1493,7 +1503,7 @@ def floor_effect_record(core, q_check=None, q_equilibrium=None, q_traced_innermo
                                         "no model axis q" if q_ma is None else
                                         f"q check not passed ({(q_check or {}).get('max_rel', (q_check or {}).get('reason'))})"))
     out = dict(q_floor=core.get("q_floor"), floor_rule=core.get("floor_rule"), floor_branch=core.get("floor_branch"),
-               acted=core.get("acted"), q_floor_met=core.get("q_floor_met"),
+               acted=core.get("acted"), q_floor_met_floored_uncorrected=core.get("q_floor_met_floored_uncorrected"),
                rho_floor=core.get("rho_floor"), rho_floor_inner=core.get("rho_floor_inner"),
                q_axis_model_readback=q_ma, q_axis_model_readback_valid=bool(rb_valid),
                q_axis_model_readback_invalid_reason=rb_reason,
@@ -1525,7 +1535,8 @@ def core_vs_floor_record(core, correction_effect):
     core current mean the fit pulled the core below the floor."""
     core = core or {}
     cce = correction_effect or {}
-    return dict(q_floor=core.get("q_floor"), floor_acted=core.get("acted"), q_floor_met=core.get("q_floor_met"),
+    return dict(q_floor=core.get("q_floor"), floor_acted=core.get("acted"),
+                q_floor_met_floored_uncorrected=core.get("q_floor_met_floored_uncorrected"),
                 q_axis_model_minus_floor=core.get("q_axis_model_minus_floor"),
                 q_min_model_minus_floor=core.get("q_min_model_minus_floor"),
                 rho_q_min_model=core.get("rho_q_min_model"),

@@ -579,12 +579,12 @@ def test_core_vs_floor_is_a_record_that_cannot_change_a_result(monkeypatch):
         np.testing.assert_equal(o.chi2, ref.chi2)
         assert o.params == ref.params
     # the record carries the floor and correction quantities as they are, with no threshold or verdict
-    core = dict(q_floor=1.0, acted=True, q_floor_met=True, q_axis_model_minus_floor=-0.03, q_min_model_minus_floor=-0.04,
+    core = dict(q_floor=1.0, acted=True, q_floor_met_floored_uncorrected=True, q_axis_model_minus_floor=-0.03, q_min_model_minus_floor=-0.04,
                 rho_q_min_model=0.1)
     cce = dict(computed=True, core_rho=0.3, d_current_inside_core_over_ip=0.01, d_q_axis_model=-0.05)
     r = real(core, cce)
     assert r["q_axis_model_minus_floor"] == -0.03 and r["d_current_inside_core_over_ip"] == 0.01
-    assert r["d_q_axis_model"] == -0.05 and not any(isinstance(v, bool) and k not in ("floor_acted", "q_floor_met",
+    assert r["d_q_axis_model"] == -0.05 and not any(isinstance(v, bool) and k not in ("floor_acted", "q_floor_met_floored_uncorrected",
                                                                                          "correction_effect_computed")
                                                     for k, v in r.items())
 

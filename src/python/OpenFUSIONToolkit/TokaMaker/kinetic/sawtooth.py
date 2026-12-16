@@ -65,7 +65,7 @@ model sources WITHOUT the floor (:func:`floor_region`; the face q of :func:`face
 
 * (a) q below the floor ON AXIS: the region is ``[0, rho_inv]`` (FUSE's rule, with a continuous edge, below);
 * (b) q at or above the floor on axis and below it OFF AXIS only (reversed shear): the floor does NOT act; the state
-  is left as it is and the record says so (``floor_branch = "off_axis"``, ``acted = False``, ``q_floor_met =
+  is left as it is and the record says so (``floor_branch = "off_axis"``, ``acted = False``, ``q_floor_met_floored_uncorrected =
   False``, the crossings of the sub-floor region kept).  Reason: a resistivity floor can only take OHMIC current out
   of the region it flattens.  Flattening from the axis out past an off-axis minimum (FUSE's rule in this case) sets
   the whole core's resistivity to its value outside the minimum; the core's current is then mostly the ohmic one,
@@ -79,7 +79,7 @@ model sources WITHOUT the floor (:func:`floor_region`; the face q of :func:`face
 
 Limitations (recorded, not hidden): (i) in case (a), where the current that holds q below the floor off axis is
 largely non-inductive (a strong off-axis source), the region must still reach past that minimum and q0 rises far
-above the floor by the mechanism of (b); the record shows it (``q_axis_after``, ``eta_ratio_inv_to_axis``).  FUSE's
+above the floor by the mechanism of (b); the record shows it (``q_axis_floored_uncorrected``, ``eta_ratio_inv_to_axis``).  FUSE's
 second step (the non-inductive flattening; here the optional mixing (F2), off by default) is what keeps such a core
 near the floor there.
 (ii) At the boundary between (a) and (b) -- the plain q0 crossing the floor while an off-axis minimum lies below
@@ -93,7 +93,7 @@ dip next to the axis; the full rise of (i) where a strong off-axis source carrie
   to the plain state's outermost upward crossing of the floor: the faces in between are scanned outward to bracket
   the first such edge and the edge is then bisected to round-off (:data:`RADIUS_ROUND_OFF`) inside the bracket, so
   where the floor is met q_min equals it to round-off.  If even the outermost crossing does not meet it, that
-  crossing is kept (as FUSE keeps its outermost node) and recorded (``q_floor_met = False``);
+  crossing is kept (as FUSE keeps its outermost node) and recorded (``q_floor_met_floored_uncorrected = False``);
 * the resistivity enters the diffusion per cell (the cell integral of the conductivity, midpoint rule); a cell cut
   by the region's edge takes the OVERLAP-WEIGHTED conductivity ``w sigma(rho_inv) + (1 - w) sigma_cell``
   (``w`` the fraction of the cell inside the region; 1 or 0 exactly for a cell wholly inside or outside), so the
@@ -526,11 +526,11 @@ def resistive_floor_steady(solver, rho_faces, q_floor=DEFAULT_Q_FLOOR, t=0.0, ps
     the axis and its outer edge ``rho_inv`` is the smallest one whose steady state (:class:`ResistiveFloor` with that
     region) has q >= ``q_floor`` on every face, searched from the axis out to the plain state's outermost upward
     crossing; where it is below the floor off axis only, or nowhere, the plain state is returned (recorded as
-    ``floor_branch`` ``"off_axis"`` with ``q_floor_met = False``, or ``"none"``).  The search: the faces between the
+    ``floor_branch`` ``"off_axis"`` with ``q_floor_met_floored_uncorrected = False``, or ``"none"``).  The search: the faces between the
     axis and that crossing are scanned outward, the first one that meets the floor brackets the edge with the point
     before it, and the edge is bisected inside the bracket to :data:`RADIUS_ROUND_OFF`; the upper end of the final
     bracket (which meets the floor) is taken.  If not even the outermost crossing meets the floor, that crossing is
-    taken (as FUSE's actor keeps its outermost node), recorded as ``q_floor_met = False``.  ``rule="grid"``
+    taken (as FUSE's actor keeps its outermost node), recorded as ``q_floor_met_floored_uncorrected = False``.  ``rule="grid"``
     (comparison only): FUSE's grid rule -- the region from the axis, its edge scanned over the faces
     ``k = 1 ... k_max`` (``k_max`` the outermost face where the plain state's q is below the floor), the first face
     whose steady state meets the floor, else ``k_max``.  Ip is the solver's Ip condition throughout.  Refused
@@ -544,7 +544,7 @@ def resistive_floor_steady(solver, rho_faces, q_floor=DEFAULT_Q_FLOOR, t=0.0, ps
     the floor), ``rho_floor`` (the outer edge ``rho_inv``; the domain's rho, 0..1), ``rho_floor_inner`` (the inner
     edge), ``n_cells_flattened`` (the number of cells whose resistivity was changed, cut cells included; 0 when
     nothing acted) and ``n_cells_cut``, the resistivity ratio ``eta(rho_inv)/eta(axis cell)`` of the plain profile,
-    ``q_min_after`` and its rho, ``q_axis_after``, ``q_floor_met``, the number of steady states formed, the flux moved
+    ``q_min_floored_uncorrected`` and its rho, ``q_axis_floored_uncorrected``, ``q_floor_met_floored_uncorrected``, the number of steady states formed, the flux moved
     on the axis cell, and -- a RECORD of the floor's effect against the plain steady state of the same sources -- the
     loop voltage and ``li3`` of both and their changes (``d_v_loop_rel``, ``d_li3``), the fraction of Ip moved from
     inside ``rho_inv`` to outside it (``current_moved_outside_over_ip``) and the largest change of the enclosed
@@ -577,8 +577,9 @@ def resistive_floor_steady(solver, rho_faces, q_floor=DEFAULT_Q_FLOOR, t=0.0, ps
                q_min_before=float(q0[jmin]), rho_q_min_before=float(rf[jmin]), q_axis_before=float(q0[0]),
                q_edge=float(q0[-1]), rho_floor_crossings=floor_crossings(rf, q0, qf), acted=False,
                n_cells_flattened=0, n_cells_cut=0, rho_floor=None, rho_floor_inner=None, eta_ratio_inv_to_axis=None,
-               q_min_after=float(q0[jmin]), rho_q_min_after=float(rf[jmin]), q_axis_after=float(q0[0]),
-               q_floor_met=bool(np.all(q0 >= qf)), n_steady_states=1, d_enclosed_current_max_over_ip=0.0,
+               q_min_floored_uncorrected=float(q0[jmin]), rho_q_min_floored_uncorrected=float(rf[jmin]),
+               q_axis_floored_uncorrected=float(q0[0]), q_floor_met_floored_uncorrected=bool(np.all(q0 >= qf)),
+               n_steady_states=1, d_enclosed_current_max_over_ip=0.0,
                d_psi_axis_cell=0.0, d_v_loop_rel=0.0, d_li3=0.0, current_moved_outside_over_ip=0.0)
     if mixing != "none":
         rec["floor_mixing"] = mixing
@@ -607,7 +608,7 @@ def resistive_floor_steady(solver, rho_faces, q_floor=DEFAULT_Q_FLOOR, t=0.0, ps
             return st0, rec, solver
         if reg["branch"] == "off_axis":
             # below the floor off axis only: the floor does not act (module docstring, case (b)); recorded
-            rec.update(floor_branch="off_axis", q_floor_met=False)
+            rec.update(floor_branch="off_axis", q_floor_met_floored_uncorrected=False)
             return st0, rec, solver
         r_in, r_max = 0.0, reg["rho_outer"]
         branch = "axis"
@@ -657,14 +658,15 @@ def resistive_floor_steady(solver, rho_faces, q_floor=DEFAULT_Q_FLOOR, t=0.0, ps
     j1 = int(np.argmin(np.where(np.isfinite(q), q, np.inf)))
     rec.update(acted=True, floor_branch=branch, n_cells_flattened=int(np.count_nonzero(w > 0.0)),
                n_cells_cut=int(np.count_nonzero((w > 0.0) & (w < 1.0))), rho_floor=float(r_use),
-               rho_floor_inner=float(r_in), eta_ratio_inv_to_axis=float(sig[0] / sig[1]), q_min_after=float(q[j1]),
-               rho_q_min_after=float(rf[j1]), q_axis_after=float(q[0]), q_floor_met=bool(np.all(q >= qf)),
+               rho_floor_inner=float(r_in), eta_ratio_inv_to_axis=float(sig[0] / sig[1]),
+               q_min_floored_uncorrected=float(q[j1]), rho_q_min_floored_uncorrected=float(rf[j1]),
+               q_axis_floored_uncorrected=float(q[0]), q_floor_met_floored_uncorrected=bool(np.all(q >= qf)),
                d_psi_axis_cell=float(st.psi[0] - st0.psi[0]))
     eff = _floor_effect_record(solver, st0, sol, st, r_use)
     rec.update({k: eff[k] for k in FLOOR_EFFECT_KEYS + ("floor_effect_computed", "floor_effect_reason") if k in eff})
     st.meta = dict(st.meta or {}, q_floor=dict(q_floor=qf, form="resistive", rule=rule, branch=branch, acted=True,
                                                rho_floor=float(r_use), rho_floor_inner=float(r_in),
-                                               q_floor_met=rec["q_floor_met"]))
+                                               q_floor_met_floored_uncorrected=rec["q_floor_met_floored_uncorrected"]))
     if edge != "sharp":
         st.meta["q_floor"]["edge"] = edge
     return st, rec, sol

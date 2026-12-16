@@ -127,7 +127,7 @@ def test_resistive_floor_conserves_ip_flattens_the_resistivity_and_raises_q():
     np.testing.assert_allclose(p1["conductivity"][rc < rf[k]], sig_inv, rtol=ULP2, atol=0)
     np.testing.assert_allclose(p1["conductivity"][rc > rf[k]], p0["conductivity"][rc > rf[k]], rtol=ULP2, atol=0)
     # the core current is flatter (less on the axis) and q is raised; the face q of the operator is the profiles' q
-    assert p1["jdotb"][0] < p0["jdotb"][0] and rec["q_min_after"] > rec["q_min_before"]
+    assert p1["jdotb"][0] < p0["jdotb"][0] and rec["q_min_floored_uncorrected"] > rec["q_min_before"]
     np.testing.assert_allclose(_face_q(s2, st), p1["q"], rtol=1e-12)
     assert st.meta["q_floor"]["rho_floor"] == rec["rho_floor"] and st.meta["q_floor"]["form"] == "resistive"
     # the modifier is attached to a copy of the solver, never to the solver itself, and only once
@@ -154,11 +154,11 @@ def test_resistive_floor_takes_the_flattening_radius_by_the_fuse_steady_state_ru
 
     assert 1 <= k <= k_max and rec["n_steady_states"] == k + 1
     assert not any(meets(j) for j in range(1, k))
-    if rec["q_floor_met"]:
-        assert meets(k) and rec["q_min_after"] >= 1.0
+    if rec["q_floor_met_floored_uncorrected"]:
+        assert meets(k) and rec["q_min_floored_uncorrected"] >= 1.0
     else:
-        assert k == k_max and not meets(k) and rec["q_min_after"] < 1.0
-    assert rec["q_floor_met"] is (fac < 2.0)           # the fixture: met below about 2.0 Ip, not met at 2.2 Ip
+        assert k == k_max and not meets(k) and rec["q_min_floored_uncorrected"] < 1.0
+    assert rec["q_floor_met_floored_uncorrected"] is (fac < 2.0)           # the fixture: met below about 2.0 Ip, not met at 2.2 Ip
 
 
 def test_resistive_floor_has_no_current_jump_at_the_flattening_radius_in_the_grid_limit():
@@ -227,7 +227,7 @@ def test_single_slice_default_floors_the_model_state_then_adds_the_corrections()
     assert core["n_cells_flattened"] == frec["n_cells_flattened"]
     assert core["rho_floor"] == pytest.approx(frec["rho_floor"] * lag["rho_map"].rho_edge, rel=1e-15)
     assert core["rho_floor_domain"] == frec["rho_floor"]
-    assert core["q_min_model"] == pytest.approx(frec["q_min_after"], rel=1e-12)
+    assert core["q_min_model"] == pytest.approx(frec["q_min_floored_uncorrected"], rel=1e-12)
     assert core["q_axis_model_minus_floor"] == pytest.approx(core["q_axis_model"] - 1.0, rel=1e-15)
     # derived cell profiles use the flattened core conductivity consistently (uniform steady loop voltage)
     np.testing.assert_allclose(a0["profiles_rho"]["v_loop"], a0["v_loop"], rtol=1e-11, atol=0.0)

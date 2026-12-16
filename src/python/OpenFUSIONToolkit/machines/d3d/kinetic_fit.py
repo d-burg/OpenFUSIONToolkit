@@ -1240,6 +1240,46 @@ def q_profile_record(gs, q_axis, n, lcfs_pad):
                 n=n, n_failed=int(np.count_nonzero(~np.isfinite(qt))), equilibrium="fit mesh", rule=Q_PROFILE_RULE)
 
 
+#: The rule of ``record["q_reported"]`` (:func:`reported_q_record`).
+Q_REPORTED_RULE = ("the record's headline q: that of the equilibrium solved and exported -- the export state "
+                   "(record['export']['rescore']['states']['export']: closed-form q0 on the export solver, q_min and "
+                   "its psi_N, q_95, the q = 1 surfaces) when the export solve converged and its state was recorded; "
+                   "otherwise the fit-mesh state (record['q_axis'] q0, record['q_profile'], the fit's q_95), labeled "
+                   "as such.  q = 1 surfaces by kinetic.export.Q_ONE_RULE; psi_N coordinates.  The q floor's own "
+                   "values (core *_floored_uncorrected) are those of the floor's state before the fitted corrections, "
+                   "a starting state, not this q.  A record that steers nothing; no threshold")
+
+
+def reported_q_record(rec, exported):
+    """``record["q_reported"]`` (:data:`Q_REPORTED_RULE`): the headline q of the record, from the export state when
+    ``exported`` and its state record exist, else from the fit-mesh state, with its source stated.  A record only;
+    a missing piece is None, never filled."""
+    from OpenFUSIONToolkit.TokaMaker.kinetic.export import Q_ONE_RULE, q_one_crossings
+    st = (((rec.get("export") or {}).get("rescore") or {}).get("states") or {}).get("export") if exported else None
+    if st and st.get("q0") is not None:
+        src, why = "export", "the exported equilibrium (export mesh)"
+        q0, qmin, xmin, q95 = st.get("q0"), st.get("q_min"), st.get("q_min_psi_n"), st.get("q_95")
+        ones = st.get("q_one_psi_n")
+    else:
+        src = "fit_mesh"
+        why = ("the fit-mesh equilibrium: " + ("the export state was not recorded" if exported else
+                                               "no exported equilibrium"))
+        q0 = (rec.get("q_axis") or {}).get("q0")
+        qp = rec.get("q_profile") or {}
+        qq = np.asarray(qp.get("q") if qp.get("q") is not None else [], float)
+        xx = np.asarray(qp.get("psi_n") if qp.get("psi_n") is not None else [], float)
+        ok = np.isfinite(qq)
+        qmin = xmin = None
+        if qq.size and ok.any():
+            i = int(np.argmin(np.where(ok, qq, np.inf)))
+            qmin, xmin = float(qq[i]), float(xx[i])
+        ones = q_one_crossings(xx, qq) if qq.size else None
+        q95 = ((rec.get("fit_record") or {}).get("q") or {}).get("q_95")
+    return dict(source=src, equilibrium=why, q0=q0, q_min=qmin, q_min_psi_n=xmin, q_95=q95,
+                q_one_surface=(None if ones is None else bool(ones)), q_one_psi_n=ones,
+                q_one_psi_n_outer=(max(ones) if ones else None), q_one_rule=Q_ONE_RULE, rule=Q_REPORTED_RULE)
+
+
 def _check_grid_settings(K, overrides):
     '''The point count ``npsi``, the finite-element orders ``order`` and ``export_order`` and the g-file grid
     ``nr``, ``nz`` of the resolved settings ``K`` checked before anything is read; ``npsi`` with a different
@@ -2463,6 +2503,7 @@ def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_se
                                                          f"follows a converged fit only: {list(CONVERGED_STATUSES)})")
         if converged:
             gfile = export_gfile
+    rec["q_reported"] = reported_q_record(rec, export_gfile is not None)
     pfile = None
     if gfile is not None and K["write_pfile"]:
         stage[0] = "pfile"

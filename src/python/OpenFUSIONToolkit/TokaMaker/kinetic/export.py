@@ -444,11 +444,35 @@ def edge_current_peak(gs):
         return dict(value=None, psi_n=None, R=None, rule=EDGE_PEAK_RULE, error=f"{type(exc).__name__}: {exc}"[:300])
 
 
+#: The rule of the q = 1 surfaces of a state (:func:`q_one_crossings`; a record).
+Q_ONE_RULE = ("psi_N of every q = 1 surface: each sign change of |q| - 1 between two neighboring finite points of the "
+              "profile (closed-form q0 at psi_N = 0, then the traced |q|), placed by linear interpolation; empty: no "
+              "q = 1 surface on the profile; no threshold, a record that steers nothing")
+
+
+def q_one_crossings(psi_n, q):
+    """psi_N of the q = 1 surfaces of a profile (:data:`Q_ONE_RULE`): sign changes of ``|q| - 1`` between neighboring
+    finite points, linearly interpolated (a point exactly at 1 counts once)."""
+    x, d = np.asarray(psi_n, float), np.abs(np.asarray(q, float)) - 1.0
+    out = []
+    for k in range(len(x) - 1):
+        a, b = d[k], d[k + 1]
+        if not (np.isfinite(a) and np.isfinite(b)):
+            continue
+        if a == 0.0:
+            out.append(float(x[k]))
+        elif a * b < 0.0:
+            out.append(float(x[k] + (x[k + 1] - x[k]) * a / (a - b)))
+    if len(x) and np.isfinite(d[-1]) and d[-1] == 0.0:
+        out.append(float(x[-1]))
+    return out
+
+
 def state_record(gs):
     """RECORD that steers nothing: the quantities of a solved state that the export re-score sets side by side for
     the fit-mesh and the export states: l_i ('iter' normalization), q0 (closed form, :func:`.fit.q_axis_record`),
-    q_min and its psi_N over that record's profile (q0 at psi_N = 0 and the traced |q| to psi_N 0.995), the edge-
-    current peak (:func:`edge_current_peak`) and the outboard-midplane separatrix radius."""
+    q_min and its psi_N over that record's profile (q0 at psi_N = 0 and the traced |q| to psi_N 0.995), the psi_N of
+    its q = 1 surfaces (:func:`q_one_crossings`), the edge-current peak (:func:`edge_current_peak`) and the outboard-midplane separatrix radius."""
     from .fit import q_axis_record
     out = {}
     try:
@@ -466,6 +490,7 @@ def state_record(gs):
             i = int(np.argmin(np.where(ok, qq, np.inf)))
             out.update(q_min=float(qq[i]), q_min_psi_n=float(xx[i]),
                        q_min_rule="minimum over psi_N = 0 (closed-form q0) and the traced |q| at psi_N 0.01-0.995")
+            out.update(q_one_psi_n=q_one_crossings(xx, qq), q_one_rule=Q_ONE_RULE)
     out["edge_current_peak"] = edge_current_peak(gs)
     try:
         sep, _ = separatrix_points(gs, n=4)

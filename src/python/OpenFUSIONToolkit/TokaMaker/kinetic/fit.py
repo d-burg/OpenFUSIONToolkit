@@ -99,8 +99,9 @@ Every result records its core treatment (``record["core"]``, :func:`.current_mod
 rho_tor,norm) and, as a record for the reader with no threshold, whether the data pull the core below the floor
 (``record["core_vs_floor"]``, :func:`.current_model.core_vs_floor_record`: the fitted model q at the axis and its
 minimum against the floor, and the signed change the corrections made to the core current and the axis q) and what the
-floor did (``record["floor_effect"]``, :func:`.current_model.floor_effect_record`: the achieved q0 and q_min of the
-solved equilibrium, the flattening region, and the change of the loop voltage and of l_i(1) and the fraction of Ip moved
+floor did (``record["floor_effect"]``, :func:`.current_model.floor_effect_record`: q0 and q_min of the solved
+equilibrium (``q_axis_model``, ``q_min_model``), whether the floor's own state before the fitted corrections met the
+floor (``q_floor_met_floored_uncorrected``; not the solved q), the flattening region, and the change of the loop voltage and of l_i(1) and the fraction of Ip moved
 outside the region against the same model without the floor); nothing reads them.
 
 Every result also records what its current corrections did to the core (``record["correction_core_effect"]``,
@@ -1131,7 +1132,7 @@ class KineticProfileModel(ProfileModel):
                                  note="no consistent center"))
         # whether the data pull the core below the floor: a record only, nothing reads it
         out["core_vs_floor"] = _cm.core_vs_floor_record(out["core"], out["correction_core_effect"])
-        # what the q floor did (achieved q0 / q_min, region, loop voltage, l_i(1), current moved): a record only
+        # what the q floor did (solved q0 / q_min, region, loop voltage, l_i(1), current moved): a record only
         res_c = center["res"] if center is not None else None
         q_chk = (getattr(res_c, "record", None) or {}).get("q_check")
         lag_c = getattr(res_c, "lag", None)

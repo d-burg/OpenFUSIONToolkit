@@ -111,13 +111,13 @@ def test_region_search_meets_the_floor_and_records_q_at_the_radius():
     st_s, rec_s, sol_s = SAW.resistive_floor_steady(sol, RF, 1.0, edge="smooth")
     st_h, rec_h, _ = SAW.resistive_floor_steady(sol, RF, 1.0)
     assert "floor_edge" not in rec_h and "q_at_rho_floor" not in rec_h
-    assert rec_s["acted"] and rec_s["floor_edge"] == "smooth" and rec_s["q_floor_met"]
+    assert rec_s["acted"] and rec_s["floor_edge"] == "smooth" and rec_s["q_floor_met_floored_uncorrected"]
     q = _fq(sol_s, st_s)
     assert np.min(q) >= 1.0 and np.min(q) - 1.0 < Q_LAND
     assert rec_s["rho_floor"] < rec_h["rho_floor"]
     assert rec_s["edge_width"] == pytest.approx(0.25 * rec_s["rho_floor"])
     assert rec_s["rho_band_outer_domain"] == pytest.approx(rec_s["rho_floor"] + rec_s["edge_width"])
-    assert rec_s["q_min_in_band"] == pytest.approx(rec_s["q_min_after"]) and rec_s["q_at_rho_floor"] >= 1.0
+    assert rec_s["q_min_in_band"] == pytest.approx(rec_s["q_min_floored_uncorrected"]) and rec_s["q_at_rho_floor"] >= 1.0
     assert 0.0 <= rec_s["rho_q_min_in_band_domain"] <= rec_s["rho_band_outer_domain"]
     assert st_s.meta["q_floor"]["edge"] == "smooth" and "edge" not in st_h.meta["q_floor"]
     assert rec_s["n_cells_cut"] > rec_h["n_cells_cut"]
@@ -162,7 +162,7 @@ def test_assembly_setting():
     for mixing in ("none", "tapered"):
         c = CM.assemble(lag, kin, src, {}, CM.CurrentModelSettings(r0=GEO.R0, floor_edge="smooth",
                                                                    floor_mixing=mixing), IP_MET)
-        assert c["core"]["floor_edge"] == "smooth" and c["core"]["acted"] and c["core"]["q_floor_met"]
+        assert c["core"]["floor_edge"] == "smooth" and c["core"]["acted"] and c["core"]["q_floor_met_floored_uncorrected"]
         assert c["core"]["q_min_model"] >= 1.0 - Q_LAND and not np.array_equal(a["jphi"], c["jphi"])
         if mixing == "tapered":
             # the mixing stays zero outside rho_inv (the smooth band is not mixed)

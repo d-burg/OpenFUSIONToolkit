@@ -71,7 +71,9 @@ The current corrections are three zero-net-current dipoles (:func:`.current_mode
 amplitude ``a_corr_k`` is the fraction of Ip that dipole moves inward between its two lobes, and its prior
 N(0, 0.02 Ip) is a prior on that moved current, the same width for all three dipoles.  ``free`` may name one
 amplitude (``a_corr_<k>``) instead of the family; an amplitude not named is held at its starting value (a
-diagnostic option; the default frees all three).
+diagnostic option; the default frees all three).  OPTIONAL per-amplitude prior width
+(:attr:`FitSettings.correction_prior_sigma`; None by default, the family's width for every amplitude): one sigma per
+amplitude, None for an amplitude that keeps the family's; the prior mean stays the family's.
 
 Ramp-up term (:attr:`FitSettings.ramp_rule`, :data:`RAMP_RULES`): the current model's non-uniform loop voltage of a
 current ramp (:func:`.current_model.ramp_term`, rate ``s_ramp`` in 1/s).  The measured rate
@@ -523,6 +525,10 @@ class FitSettings:
     # measure only under "held" (under "auto" the record's ramp block states the measure and the choice).
     ramp_rule: str = "auto"
     ramp_measure: Any = None
+    # OPTIONAL per-amplitude prior sigma of the current corrections (module docstring): None (default: every amplitude
+    # takes the a_corr family's prior), or one entry per amplitude a_corr_k, a sigma > 0 (fraction of Ip) or None (the
+    # family's sigma); the mean is the family's.  Left out of as_dict when None
+    correction_prior_sigma: Any = None
 
     def __post_init__(self):
         for what, given in (("priors", self.priors), ("bounds", self.bounds), ("max_step", self.max_step)):
@@ -533,6 +539,16 @@ class FitSettings:
         for name, b in self.bounds.items():
             if len(tuple(b)) != 2 or not float(b[0]) < float(b[1]):
                 raise ValueError(f"FitSettings.bounds[{name!r}] must be (lo, hi) with lo < hi, got {b!r}")
+        if self.correction_prior_sigma is not None:
+            cps = tuple(self.correction_prior_sigma)
+            if len(cps) != _cm.N_CORRECTIONS:
+                raise ValueError(f"correction_prior_sigma needs one entry per correction amplitude "
+                                 f"({_cm.N_CORRECTIONS}), got {len(cps)}")
+            for v in cps:
+                if v is not None and (isinstance(v, (bool, np.bool_, str, bytes)) or not np.isfinite(float(v))
+                                      or not float(v) > 0.0):
+                    raise ValueError(f"correction_prior_sigma: each entry must be None or a finite sigma > 0, got {v!r}")
+            self.correction_prior_sigma = tuple(None if v is None else float(v) for v in cps)
         if self.jacobian_steps not in JACOBIAN_STEP_KINDS:
             raise ValueError(f"jacobian_steps must be one of {JACOBIAN_STEP_KINDS}")
         if isinstance(self.noise_retries, bool) or int(self.noise_retries) != self.noise_retries \
@@ -606,6 +622,8 @@ class FitSettings:
             d.pop("core_bounds", None)
         if self.core_start == "cold":
             d.pop("core_start", None)
+        if self.correction_prior_sigma is None:
+            d.pop("correction_prior_sigma", None)
         if self.ramp_rule != "held":
             # "off" and the default "auto": the rule is stated, the measure is not (under "auto" the fit record's
             # ramp block states the measure and the choice)
@@ -722,10 +740,14 @@ def _expand(free):
 
 def _spec(name, settings):
     """The specification of parameter ``name`` (``a_corr_<k>``: the ``a_corr`` family's) with the overrides of
-    ``settings.priors`` and ``settings.bounds``, keyed by the family name as ``max_step`` is."""
+    ``settings.priors`` and ``settings.bounds``, keyed by the family name as ``max_step`` is; an amplitude's own prior
+    sigma from ``settings.correction_prior_sigma`` where it gives one."""
     family = "a_corr" if name.startswith("a_corr_") else name
     base = PARAMETERS[family]
     prior = settings.priors.get(family, base["prior"])
+    cps = getattr(settings, "correction_prior_sigma", None)
+    if family == "a_corr" and cps is not None and cps[int(name.split("_")[-1])] is not None:
+        prior = (prior[0], cps[int(name.split("_")[-1])])
     bounds = settings.bounds.get(family, base["bounds"])
     note = base["note"]
     if family == "a_core" and getattr(settings, "core_bounds", "positive") == "two_sided":

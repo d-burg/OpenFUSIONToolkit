@@ -525,6 +525,10 @@ class CurrentModelSettings:
     # floor of eq. F1 with floor_mixing as given; f < 1 carries its own mixing (floor_mixing "none" or "complete",
     # sharp edge); needs core_relaxation "q_floor"; left out of as_dict when 1.0
     floor_fraction: float = 1.0
+    # OPTIONAL mixing of the partial flattening (sawtooth.FRACTION_MIXINGS, eq. F4): "complete" (default; the
+    # overlap weights times f) or "tapered" (the tapered weights times f: the tapered mixing scaled by f, continuous at
+    # the region's edge); needs floor_fraction < 1 and floor_mixing "none"; left out of as_dict when "complete"
+    floor_fraction_mixing: str = "complete"
     # OPTIONAL state the q floor is decided and applied on (FLOOR_STATES): "model" (default) or "corrected" (the steady
     # state with the corrections, core term and ramp-up term among the sources; module docstring); needs core_relaxation
     # "q_floor" and core_radius "fixed"; left out of as_dict when "model".  Limitation: a reversed-shear corrected state
@@ -565,6 +569,14 @@ class CurrentModelSettings:
             if self.core_relaxation != "q_floor":
                 raise ValueError("floor_fraction acts in the q floor's region: it needs core_relaxation 'q_floor'")
             _saw._check_partial(self.floor_mixing, self.floor_edge)
+        _saw._check_fraction_mixing(self.floor_fraction_mixing)
+        if self.floor_fraction_mixing != "complete":
+            if fr == 1.0:
+                raise ValueError("floor_fraction_mixing is the mixing of a floor fraction below 1: it needs "
+                                 "floor_fraction < 1")
+            if self.floor_mixing != "none":
+                raise ValueError("floor_fraction_mixing sets the mixing of the partial flattening: floor_mixing must "
+                                 "be 'none' with it")
         if self.core_radius not in CORE_RADII:
             raise ValueError(f"core_radius must be one of {CORE_RADII}")
         if self.core_radius == "floor" and self.core_relaxation != "q_floor":
@@ -620,6 +632,8 @@ class CurrentModelSettings:
             d.pop("floor_edge", None)            # likewise
         if d.get("floor_fraction") == 1.0:
             d.pop("floor_fraction", None)        # likewise
+        if d.get("floor_fraction_mixing") == "complete":
+            d.pop("floor_fraction_mixing", None)  # likewise
         if d.get("floor_state") == "model":
             d.pop("floor_state", None)           # likewise
         if d.get("core_radius") == "fixed":
@@ -1450,6 +1464,9 @@ def _floor_edge_kw(cfg):
     f = float(getattr(cfg, "floor_fraction", 1.0))
     if f != 1.0:
         kw["fraction"] = f
+    m = getattr(cfg, "floor_fraction_mixing", "complete")
+    if m != "complete":
+        kw["fraction_mixing"] = m
     return kw
 
 

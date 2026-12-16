@@ -131,7 +131,13 @@ OPTIONAL partial flattening (``fraction`` ``f`` in (0, 1]; 1 by default, everyth
     sigma(rho) -> (1 - f) sigma(rho) + f sigma(rho_1),     <J_NI.B> -> (1 - f) <J_NI.B> + f jbar           (F4)
 
 the cut cell with the weight ``f w`` (``w`` its overlap) in both, i.e. eq. F1 and the complete mixing of eq. F2 with
-their weights times ``f``.  The CONDUCTIVITY is blended, not the resistivity: the diffusion takes the cell integral of
+their weights times ``f``.  OPTIONAL mixing of the partial flattening (``fraction_mixing``,
+:data:`FRACTION_MIXINGS`; ``"complete"`` by default, as just stated): ``"tapered"`` mixes the non-inductive current
+with the tapered weights of eq. F2 times ``f`` instead (the conductivity blend is unchanged).  ``jbar`` does not
+depend on a common factor of the weights, so ``<J_NI.B> -> <J_NI.B> + f (T(<J_NI.B>) - <J_NI.B>)``, ``T`` the tapered
+mixing of eq. F2: the tapered mixing scaled by ``f`` (``f = 1``: ``T`` itself).  ``sum W <J_NI.B>`` in the region is
+conserved as before; the weight and its slope vanish at ``rho_1``, so the mixed current is continuous there, where the
+complete weights leave a step of ``f (jbar - <J_NI.B>(rho_1))``.  The CONDUCTIVITY is blended, not the resistivity: the diffusion takes the cell integral of
 the conductivity, the cut cell's overlap rule is a blend of conductivities, and at a fixed loop voltage the inductive
 current is ``sigma E``, so ``f`` is the fraction by which the inductive current is flattened, as it is for the
 non-inductive current (a blend of resistivities would flatten by a fraction that depends on the resistivity ratio).
@@ -184,6 +190,7 @@ __all__ = [
     "FLOOR_EDGES",
     "FLOOR_EDGE_WIDTH",
     "check_floor_fraction",
+    "FRACTION_MIXINGS",
     "edge_window",
     "edge_width",
     "mix_in_region",
@@ -209,6 +216,9 @@ RESISTIVE_FLOOR_RULES = ("continuous", "grid")
 #: resistivity alone), ``"tapered"`` (weight ``(1 - (rho / rho_inv)^2)^2``, cell-averaged; a hand-chosen shape with no
 #: derivation) or ``"complete"`` (weight 1 inside the region, the overlap for the cut cell).
 FLOOR_MIXINGS = ("none", "tapered", "complete")
+#: Mixing of the non-inductive current with a floor fraction ``f < 1`` (module docstring, eq. F4): ``"complete"``
+#: (default; the overlap weights times ``f``) or ``"tapered"`` (the tapered weights of eq. F2 times ``f``).
+FRACTION_MIXINGS = ("complete", "tapered")
 #: Edge of the floor's conductivity cap (module docstring, eq. F3): ``"sharp"`` (default; the overlap-weighted cut cell)
 #: or ``"smooth"`` (the cell averages of the C^1 window of eq. F3).
 FLOOR_EDGES = ("sharp", "smooth")
@@ -243,6 +253,20 @@ def _check_partial(mixing, edge):
                          "combined with the tapered mixing")
     if edge != "sharp":
         raise ValueError("a floor fraction below 1 is defined with the sharp edge only")
+
+
+def _fraction_mixing_weights(faces, r_out, fraction, fraction_mixing):
+    """The mixing weights of the partial flattening (eq. F4): ``f`` times the overlap with ``[0, r_out]``
+    (``"complete"``) or ``f`` times the tapered weights of eq. F2 (``"tapered"``)."""
+    if fraction_mixing == "tapered":
+        return fraction * _tapered_weights(faces, r_out)
+    return fraction * _overlap_weights(faces, 0.0, r_out)
+
+
+def _check_fraction_mixing(fraction_mixing):
+    if fraction_mixing not in FRACTION_MIXINGS:
+        raise ValueError(f"fraction_mixing must be one of {FRACTION_MIXINGS}")
+    return fraction_mixing
 
 
 def _check_q_floor(q_floor):
@@ -417,13 +441,14 @@ class ResistiveFloor:
     """
 
     def __init__(self, solver, q_floor, rho_inv, rho_faces, rho_inner=0.0, mixing="none", edge="sharp",
-                 fraction=1.0):
+                 fraction=1.0, fraction_mixing="complete"):
         self.solver = solver
         self.q_floor = _check_q_floor(q_floor)
         self.rho_inv = float(rho_inv)
         self.rho_inner = float(rho_inner)
         self.rho_faces = np.asarray(rho_faces, float)
         self.fraction = check_floor_fraction(fraction)
+        self.fraction_mixing = _check_fraction_mixing(fraction_mixing)
         if self.fraction < 1.0:
             _check_partial(mixing, edge)
             if self.rho_inner != 0.0:
@@ -477,9 +502,10 @@ class ResistiveFloor:
     def mixing_weights(self, faces):
         """The cells' mixing weights ``w`` of eq. F2 (``"complete"``: the overlap with the region; ``"tapered"``: the
         cell average of ``(1 - (rho / rho_inv)^2)^2``; ``"none"``: zero).  With a fraction ``f < 1`` (eq. F4): the
-        overlap times ``f``, whatever ``mixing`` says."""
+        overlap times ``f`` (``fraction_mixing`` "complete") or the tapered weights times ``f`` ("tapered"), whatever
+        ``mixing`` says."""
         if self.fraction < 1.0:
-            return self.cap_weights(faces)
+            return _fraction_mixing_weights(faces, self.rho_inv, self.fraction, self.fraction_mixing)
         if self.mixing == "complete":
             return _overlap_weights(faces, self.rho_inner, self.rho_inv)
         if self.mixing == "tapered":
@@ -578,7 +604,7 @@ def _floor_effect_record(solver, st0, sol_f, st_f, r_out):
 
 
 def resistive_floor_steady(solver, rho_faces, q_floor=DEFAULT_Q_FLOOR, t=0.0, psi_boundary=0.0, rule="continuous",
-                           mixing="none", edge="sharp", fraction=1.0):
+                           mixing="none", edge="sharp", fraction=1.0, fraction_mixing="complete"):
     r"""Steady state of ``solver`` with the resistive q floor (module docstring, eq. F1 and the steady-state rule).
 
     The plain steady state first.  The branch is the one of :func:`floor_region` (``rule="continuous"``, default):
@@ -628,6 +654,9 @@ def resistive_floor_steady(solver, rho_faces, q_floor=DEFAULT_Q_FLOOR, t=0.0, ps
     to :data:`RADIUS_ROUND_OFF` inside that bracket; the upper end is taken.  No such face inside the domain is refused
     (:class:`QFloorRefused`).  Recorded: ``floor_fraction``, ``rho_floor`` (= ``rho_1``), ``q_at_rho_floor`` (the
     face q interpolated there), ``fixed_point`` (``g`` at both ends of the final bracket and its width).
+
+    ``fraction_mixing`` (:data:`FRACTION_MIXINGS`, default ``"complete"``): the mixing weights of eq. F4 with
+    ``f < 1``; ``"tapered"`` is recorded as ``floor_fraction_mixing``; refused with ``f = 1`` (nothing to act on).
     """
     if rule not in RESISTIVE_FLOOR_RULES:
         raise ValueError(f"rule must be one of {RESISTIVE_FLOOR_RULES}")
@@ -637,6 +666,9 @@ def resistive_floor_steady(solver, rho_faces, q_floor=DEFAULT_Q_FLOOR, t=0.0, ps
         raise ValueError(f"edge must be one of {FLOOR_EDGES}")
     qf = _check_q_floor(q_floor)
     frac = check_floor_fraction(fraction)
+    _check_fraction_mixing(fraction_mixing)
+    if fraction_mixing != "complete" and frac == 1.0:
+        raise ValueError("fraction_mixing is the mixing of a floor fraction below 1: it needs fraction < 1")
     if frac < 1.0:
         _check_partial(mixing, edge)
         if rule != "continuous":
@@ -658,6 +690,8 @@ def resistive_floor_steady(solver, rho_faces, q_floor=DEFAULT_Q_FLOOR, t=0.0, ps
         rec["floor_mixing"] = mixing
     if frac < 1.0:
         rec["floor_fraction"] = frac
+        if fraction_mixing != "complete":
+            rec["floor_fraction_mixing"] = fraction_mixing
     if edge != "sharp":
         rec["floor_edge"] = edge
     if not q0[-1] >= qf:
@@ -690,7 +724,7 @@ def resistive_floor_steady(solver, rho_faces, q_floor=DEFAULT_Q_FLOOR, t=0.0, ps
 
         def ev(r):
             s_ = ResistiveFloor(solver, qf, rho_inv=r, rho_inner=r_in, rho_faces=rf, mixing=mixing,
-                                edge=edge, fraction=frac).with_solver()
+                                edge=edge, fraction=frac, fraction_mixing=fraction_mixing).with_solver()
             st_ = s_.steady_state(rf, t=t, psi_boundary=psi_boundary)
             rec["n_steady_states"] += 1
             q_ = face_q(st_, phi_b)

@@ -42,6 +42,24 @@ Physics (all in Python, iterated with the geometry):
     amplitude is used.  What the floor did is recorded (``core``; :func:`floor_effect_record`);
     OPTIONAL smooth edge of the cap (:attr:`CurrentModelSettings.floor_edge`; ``"sharp"`` by default): the C^1
     window of :mod:`.sawtooth` eq. F3 instead of the corner at the flattening radius;
+    OPTIONAL state the floor acts on (:attr:`CurrentModelSettings.floor_state`, :data:`FLOOR_STATES`; ``"model"``
+    by default, everything above bit for bit).  ``"corrected"``: the floor is decided and applied on the steady state
+    with EVERY source -- bootstrap, driven, the corrections, the core term and the ramp-up term -- with the same rules
+    (:func:`.sawtooth.resistive_floor_steady`): it acts only where that state's q is below the floor on axis, its region
+    is found on that state (with ``floor_fraction`` < 1 the region's edge is the q = q_floor radius of the floored
+    state itself), and the solved state is the floored state, with no response superposed afterwards.  With mixing
+    (``floor_mixing`` or ``floor_fraction`` < 1) the whole non-inductive source is mixed in the region, the
+    corrections' current included: a reconnecting core redistributes the current whatever drives it, and inside the
+    region the core's shape is then the floor's, not a correction's.  The ramp-up term is made from the model's plain
+    steady state (it is one of the floored sources).  At zero correction amplitudes (and no core or ramp-up term) the
+    two states are the same.  The core term's radius ``"floor"`` is refused with it (circular).  Across the act /
+    no-act boundary in a fit parameter the state is continuous where that state's q is monotone (the region shrinks
+    to the axis).  LIMITATION, documented and not smoothed: a reversed-shear corrected state (q at or above the floor
+    on axis, below it off axis) is left alone (:func:`.sawtooth.floor_region`, branch ``"off_axis"``), so where a fit
+    parameter takes the axis q across the floor while an off-axis q stays below it, the state jumps (the region does
+    not shrink to the axis).  What a fit met is recorded (``record["floor_corrected"]`` of :func:`.fit.reconstruct`:
+    the final branch and region edge, and the Jacobian assemblies and accepted steps on the other side of the boundary
+    from their center);
   - ``"none"``: the plain steady state, q unconstrained.
 
   Every assembly records the treatment, ``q_floor``, whether the floor acted, the
@@ -315,6 +333,10 @@ CORRECTION_PRIOR_FLAG_LEVEL = 50.0
 #: Core treatments of the current model (:attr:`CurrentModelSettings.core_relaxation`, module docstring):
 #: ``"q_floor"`` (default; time-averaged, q held at ``q_floor``) and ``"none"``.
 CORE_RELAXATIONS = ("q_floor", "none")
+#: The state on which the q floor is decided and applied (:attr:`CurrentModelSettings.floor_state`, module docstring):
+#: ``"model"`` (default; the model sources alone, the corrections' steady response added after the floor) or
+#: ``"corrected"`` (the steady state with every source -- model, corrections, core term, ramp-up term -- floored as one).
+FLOOR_STATES = ("model", "corrected")
 
 class ModelFailure(RuntimeError):
     """A model evaluation that cannot produce a profile."""
@@ -503,6 +525,11 @@ class CurrentModelSettings:
     # floor of eq. F1 with floor_mixing as given; f < 1 carries its own mixing (floor_mixing "none" or "complete",
     # sharp edge); needs core_relaxation "q_floor"; left out of as_dict when 1.0
     floor_fraction: float = 1.0
+    # OPTIONAL state the q floor is decided and applied on (FLOOR_STATES): "model" (default) or "corrected" (the steady
+    # state with the corrections, core term and ramp-up term among the sources; module docstring); needs core_relaxation
+    # "q_floor" and core_radius "fixed"; left out of as_dict when "model".  Limitation: a reversed-shear corrected state
+    # is left alone, so the state jumps where the axis q crosses the floor with an off-axis q below it (docstring)
+    floor_state: str = "model"
     # OPTIONAL radius of the core term's axis lobe (CORE_RADII): "fixed" (default, CORE_TERM_RHO_C) or "floor" (the q
     # floor's inversion radius of the same assembly, CORE_RADIUS_RULE; needs core_relaxation "q_floor"); used only when
     # a_core is given; left out of as_dict when "fixed"
@@ -543,6 +570,14 @@ class CurrentModelSettings:
         if self.core_radius == "floor" and self.core_relaxation != "q_floor":
             raise ValueError("core_radius 'floor' is the q floor's inversion radius: it needs core_relaxation "
                              "'q_floor'")
+        if self.floor_state not in FLOOR_STATES:
+            raise ValueError(f"floor_state must be one of {FLOOR_STATES}")
+        if self.floor_state != "model":
+            if self.core_relaxation != "q_floor":
+                raise ValueError("floor_state is the state the q floor acts on: it needs core_relaxation 'q_floor'")
+            if self.core_radius != "fixed":
+                raise ValueError("floor_state 'corrected' decides the floor's region with the core term among the "
+                                 "sources: the core term's radius cannot be that region (core_radius 'fixed' only)")
         qf = float(self.q_floor)
         if not (np.isfinite(qf) and qf > 0.0):
             raise ValueError("q_floor must be finite and > 0")
@@ -585,6 +620,8 @@ class CurrentModelSettings:
             d.pop("floor_edge", None)            # likewise
         if d.get("floor_fraction") == 1.0:
             d.pop("floor_fraction", None)        # likewise
+        if d.get("floor_state") == "model":
+            d.pop("floor_state", None)           # likewise
         if d.get("core_radius") == "fixed":
             d.pop("core_radius", None)           # likewise
         if self.knots is None:
@@ -1184,13 +1221,16 @@ def assemble(lag, kin, src, params, cfg, ip):
     s_ramp = ramp_rate(p)
     ramp = pre_floor = None
     radius_floor = a_core != 0.0 and cfg.core_radius == "floor"
+    # OPTIONAL floor_state "corrected" (module docstring): the floor decided and applied on the steady state with every
+    # source; the ramp-up term is then made from the model's plain steady state (it is one of those sources)
+    on_corrected = cfg.core_relaxation == "q_floor" and getattr(cfg, "floor_state", "model") == "corrected"
     if s_ramp is not None or radius_floor:
         # the MODEL's steady state (bootstrap + driven current, with the q floor where it acts) made first: the
         # OPTIONAL ramp-up term (ramp_term) is made from it, then given to the solver among the corrections' sources
         # (after the floor); the OPTIONAL core term with core_radius "floor" takes its radius from the floor's region
         sol_m = build_solver(lag, jbs + jcd, ipv)
         st_m = sol_m.steady_state(rf)
-        if cfg.core_relaxation == "q_floor":
+        if cfg.core_relaxation == "q_floor" and not on_corrected:
             st_f, floor_rec, sol_f_used = _saw.resistive_floor_steady(sol_m, rf, cfg.q_floor,
                                                                         mixing=cfg.floor_mixing,
                                                                         **_floor_edge_kw(cfg))
@@ -1233,7 +1273,18 @@ def assemble(lag, kin, src, params, cfg, ip):
     sig_l = _interp(ge, lag["sigma"], lx, log=True)
     saw = dict(active=False)
     sol_prof = sol
-    if cfg.core_relaxation == "q_floor":
+    if on_corrected:
+        # floor_state "corrected": the branch, the region and the flattening of the q floor decided on the steady state
+        # with every source (model, corrections, core term, ramp-up term) and applied to it; with mixing (sawtooth eq.
+        # F2 / F4) the solver's whole non-inductive source is mixed in the region
+        state, floor_rec, sol_prof = _saw.resistive_floor_steady(sol, rf, cfg.q_floor, mixing=cfg.floor_mixing,
+                                                                 **_floor_edge_kw(cfg))
+        floor_rec = dict(floor_rec, floor_state="corrected")
+        if ramp is not None:
+            ramp["record"] = dict(ramp["record"], frame="the model's plain conductivity (floor_state 'corrected': the "
+                                                        "ramp-up term is a source of the floored state)")
+        saw.update(mode="q floor, resistive (time-averaged state; decided and applied on the corrected state)")
+    elif cfg.core_relaxation == "q_floor":
         # the time-averaged state: the MODEL's steady state (bootstrap + driven current) with the q floor FIRST,
         # then the corrections' steady response -- the steady state with them among the sources minus the one
         # without, plain resistivity -- added, so the floor never cancels a correction; where the floor does not
@@ -1408,6 +1459,11 @@ FLOORED_UNCORRECTED_NOTE = ("q_min_floored_uncorrected, rho_q_min_floored_uncorr
                             "+ driven) with the floor, BEFORE the fitted corrections and the core term are added -- a "
                             "starting state, not the solved q.  The solved state's q is q_min_model / q_axis_model "
                             "here and record['q_reported'] (the exported equilibrium) in the front end's record")
+#: The same entries with ``floor_state = "corrected"`` (recorded with them).
+FLOORED_CORRECTED_NOTE = ("with floor_state 'corrected', q_min_floored_uncorrected, rho_q_min_floored_uncorrected, "
+                          "q_axis_floored_uncorrected and q_floor_met_floored_uncorrected are those of the floored "
+                          "CORRECTED state (every source, the corrections included), the state the equilibrium is "
+                          "solved with; q_axis_before / q_min_before are those of the same sources without the floor")
 
 
 def core_record(floor_rec, cfg, q_model, rho_tor, rho_edge):
@@ -1441,9 +1497,15 @@ def core_record(floor_rec, cfg, q_model, rho_tor, rho_edge):
         if rec.get("q_floor") is not None:
             rec["q_min_model_minus_floor"] = float(q[j] - rec["q_floor"])
             rec["q_axis_model_minus_floor"] = float(q[0] - rec["q_floor"])
+        on_corrected = rec.get("floor_state") == "corrected"
         if rec.get("q_floor") is not None:
-            rec["floored_uncorrected_note"] = FLOORED_UNCORRECTED_NOTE
-        if rec.get("acted") and rec.get("q_floor") is not None:
+            rec["floored_uncorrected_note"] = FLOORED_CORRECTED_NOTE if on_corrected else FLOORED_UNCORRECTED_NOTE
+        if rec.get("acted") and rec.get("q_floor") is not None and on_corrected:
+            rec["corrected_state"] = dict(
+                q_min=float(q[j]), q_axis=float(q[0]), floor_mixing=getattr(cfg, "floor_mixing", "none"),
+                q_min_above_floor_while_acting=bool(q[j] > rec["q_floor"]),
+                note="record only: the floor's region was decided on this corrected state; nothing reads it")
+        elif rec.get("acted") and rec.get("q_floor") is not None:
             # a record only (no gate): the region is decided on the plain MODEL state (bootstrap + driven, no
             # corrections), so the floor (and the mixing) can act while the final, corrected state has no q at the
             # floor anywhere
@@ -1599,7 +1661,24 @@ def _log_assembly(core):
     if log is None:
         return
     c = core or {}
-    log.append(dict(branch=c.get("floor_branch"), q_floor=c.get("q_floor"), q_axis_plain=c.get("q_axis_before")))
+    ent = dict(branch=c.get("floor_branch"), q_floor=c.get("q_floor"), q_axis_plain=c.get("q_axis_before"))
+    if c.get("floor_state") == "corrected":
+        ent["acted"] = bool(c.get("acted"))
+    log.append(ent)
+
+
+def floor_corrected_record(core, jacobians, accepted):
+    """floor_state "corrected" only: whether the floor acted at the final center, its region edge, and how many
+    Jacobian assemblies (``jacobians``, :func:`.fit._note_jacobian`) and accepted steps (``accepted``: counts) were on
+    the other side of the act / no-act boundary from their center -- a RECORD (nothing reads it)."""
+    c = core or {}
+    jac = [j for j in (jacobians or []) if isinstance(j, dict) and "n_act_changed" in j]
+    return dict(acted=c.get("acted"), floor_branch=c.get("floor_branch"), rho_1=c.get("rho_floor"),
+                rho_1_domain=c.get("rho_floor_domain"), n_jacobians=len(jac),
+                n_jacobians_act_changed=sum(1 for j in jac if j["n_act_changed"]),
+                n_jacobian_assemblies_act_changed=sum(j["n_act_changed"] for j in jac),
+                n_accepted=accepted.get("n"), n_accepted_act_changed=accepted.get("n_changed"),
+                note="record only: the fit that wrote this record; nothing reads it")
 
 
 def branch_flip_record(log, jacobians=None, final_core=None):

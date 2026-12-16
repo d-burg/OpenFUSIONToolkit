@@ -2511,8 +2511,24 @@ def _note_jacobian(jacobians, log, i0, c, lab):
     center_branch = (((c.get("res").assembly or {}).get("core") or {}).get("floor_branch")
                      if c.get("res") is not None else None)
     br = sorted({str(e.get("branch")) for e in log[i0:]} | {str(center_branch)})
-    jacobians.append(dict(label=lab, center_branch=center_branch, branches=br, n_assemblies=len(log) - i0,
-                          mixed=len(br) > 1))
+    d = dict(label=lab, center_branch=center_branch, branches=br, n_assemblies=len(log) - i0, mixed=len(br) > 1)
+    cc = _core_of(c)
+    if cc.get("floor_state") == "corrected":      # floor_state "corrected": assemblies on the other side from c
+        d["n_act_changed"] = sum(1 for e in log[i0:] if "acted" in e and e["acted"] != bool(cc.get("acted")))
+    jacobians.append(d)
+
+
+def _core_of(c):
+    return ((c["res"].assembly or {}).get("core") or {}) if c is not None and c.get("res") is not None else {}
+
+
+def _note_accept(box, c, t):
+    """floor_state "corrected": count an accepted step ``t`` from center ``c`` and whether the floor's act / no-act
+    differs between them (a record only)."""
+    a, b = _core_of(c), _core_of(t)
+    if b.get("floor_state") == "corrected":
+        box["n"] += 1
+        box["n_changed"] += int(bool(a.get("acted")) != bool(b.get("acted")))
 
 
 def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, initial_profiles=None, label="fit",
@@ -2526,6 +2542,7 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
     speed_given = speed
     speed = _speed.check_speed(speed, fm)
     branch_jacobians = []
+    accept_box = dict(n=0, n_changed=0)         # floor_state "corrected": accepted steps (_note_accept)
     settings = settings or FitSettings()
     # jacobian_steps="broyden" (module docstring): the step Jacobian and its counters; None in the other modes
     bro = (dict(J=None, age=0, handed_over=False, n_fresh=0, n_approx=0, n_updates=0, pre=None)
@@ -2616,6 +2633,8 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
         # the profile model's records of the final center (kinetic: the correction's core effect, the core
         # treatment, what the q floor did, the floor's branch record)
         rec.update(model.records(center, settings, branch_jacobians))
+        if (rec.get("core") or {}).get("floor_state") == "corrected":
+            rec["floor_corrected"] = _cm.floor_corrected_record(rec["core"], branch_jacobians, accept_box)
         if bro is not None:
             # jacobian_steps="broyden": what the step Jacobian did (a record only; absent in the other modes)
             rec["broyden"] = dict(
@@ -3290,6 +3309,7 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                 tr["gain_ratio"] = dchi / pred if pred > 0 else None
                 if dchi > settings.noise_factor * (noise["chi2"] or 0.0) and dchi > 0:
                     rel_hist.append(dchi / max(center["chi2"]["objective"], 1e-300))
+                    _note_accept(accept_box, center, trial)
                     center = trial
                     lam = max(lam * settings.lm_down, settings.lm_lambda_min)
                     accepted = True
@@ -3372,6 +3392,7 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                                         trial["chi2"]["objective"] - center["chi2"]["objective"]))
                 if trial is not None and trial["chi2"]["objective"] <= center["chi2"]["objective"] + \
                         settings.noise_factor * (noise["chi2"] or 0.0):
+                    _note_accept(accept_box, center, trial)
                     center = trial
                     fin["accepted"] = True
                 else:

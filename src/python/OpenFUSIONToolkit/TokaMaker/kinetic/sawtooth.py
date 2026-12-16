@@ -39,8 +39,10 @@ average of ``u(rho) = (1 - (rho / rho_inv)^2)^2`` on ``[0, rho_inv]`` (1 on the 
 (FUSE uses a flattening factor 0.5 and a smoothing width instead), a modeling choice like the complete one.  What (F2)
 conserves exactly (to round-off), with either weight: ``sum_i W_i <J_NI.B>_i``, the non-inductive part of ``I/F`` at the
 region's edge, so the enclosed non-inductive current there; cells with ``w = 0`` keep their values bit for bit, so
-nothing outside the region changes.  Only the MODEL's non-inductive current (bootstrap and driven) is mixed, never
-the fit's current corrections, core term or ramp-up term.  The region is decided with the mixing in the floor's
+nothing outside the region changes.  The mixing acts on the source of the solver it is given: with the current
+model's default floor state only the MODEL's non-inductive current (bootstrap and driven) is mixed, never the fit's
+current corrections, core term or ramp-up term; with its floor state "corrected" the solver carries all of them and
+all are mixed.  The region is decided with the mixing in the floor's
 steady states (the region search below).  With mixing, q0 sits closer to the floor partly BY CONSTRUCTION: q0 is no
 evidence for the mixing.
 

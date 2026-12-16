@@ -149,11 +149,13 @@ vanish identically on the magnetic axis.  Every fit records what its corrections
 (:func:`correction_core_effect`).
 
 OPTIONAL core term (:func:`core_term_shape`, parameter ``a_core``; absent unless given -- a fit frees it only when
-``a_core`` is named in ``fit.FitSettings.free``, which needs ``bound_handling="active_set"``): the axis lobe
+``a_core`` is named in ``fit.FitSettings.free``; with ``fit.FitSettings.core_bounds`` "positive" that needs
+``bound_handling="active_set"``, with "two_sided" it has no bounds): the axis lobe
 ``B_{0,4}(v) = (1 - v)^4``, ``v = (rho_tor,norm / rho_c)^2`` clipped to [0, 1] (``rho_c`` = :data:`CORE_TERM_RHO_C`),
 minus the return shape ``(1 - rho_tor,norm^2)^2`` over the whole plasma, each normalized to ``|Ip|`` on the diffusion
 cells and the outer layer (the quadrature of the corrections): zero net current; ``a_core`` is the fraction of ``|Ip|``
-in the axis lobe (a > 0 peaks the core current and lowers q0).  It is added with the corrections (after the floor where
+in the axis lobe (a > 0 peaks the core current and lowers q0; a < 0 hollows it and raises q0: the shape is the same,
+the term is linear in ``a_core`` and its net current is zero for either sign).  It is added with the corrections (after the floor where
 the q floor acts).  The diffusion solver gets it EXACTLY: its ``<J_NI.B>`` is the table of the other sources plus the
 term evaluated as a function of the domain's rho, and the outer layer's samples plus the term at the layer's rho (the
 narrow lobe through the PCHIP table would leave a net current and a source that is not affine in ``a_core``).  So the

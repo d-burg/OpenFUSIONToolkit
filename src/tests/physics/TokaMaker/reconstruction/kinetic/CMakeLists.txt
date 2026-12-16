@@ -84,3 +84,4 @@ configure_file( test_TokaMaker_kinetic_anchor_follow_after.py ${CMAKE_CURRENT_BI
 configure_file( test_TokaMaker_kinetic_merge_hold.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_move_solver_drop.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_ramp_auto.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
+configure_file( test_TokaMaker_kinetic_core_variants.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )

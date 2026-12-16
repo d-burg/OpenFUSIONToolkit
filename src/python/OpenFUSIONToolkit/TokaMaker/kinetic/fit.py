@@ -50,17 +50,22 @@ name               meaning                                     default prior / b
                    rho_tor,norm^2, ``correction_shapes``)
 ``ip_rel``         plasma-current target relative to the       no prior row (its datum is the Ip
                    measured Ip: target = Ip_meas (1 + ip_rel)  measurement row); +-0.2
-``a_core``         OPTIONAL core term: fraction of |Ip| in     N(0, 0.010); bounds 0..0.20.  Not free by
-                   the axis lobe inside rho_c 0.30, returned   default; free only with bound_handling
-                   over the whole plasma                       "active_set" (hand-set values, not approved)
+``a_core``         OPTIONAL core term: fraction of |Ip| in     N(0, 0.010); bounds 0..0.20 ("positive"), or
+                   the axis lobe inside rho_c 0.30, returned   none ("two_sided").  Not free by default;
+                   over the whole plasma                       "positive" only with bound_handling
+                                                               "active_set" (hand-set values, not approved)
 =================  ==========================================  ======================================
 
 The OPTIONAL core term (:func:`.current_model.core_term_shape`; ``a_core`` named in ``free``): its prior, bounds, first
 step and step cap (:data:`CORE_TERM_PRIOR`, :data:`CORE_TERM_BOUNDS`, :data:`CORE_TERM_STEP0`,
 :data:`CORE_TERM_MAX_STEP`) and its radius (:data:`.current_model.CORE_TERM_RHO_C`) are HAND-SET and NOT APPROVED.  Its
-start is its prior mean 0, its lower bound: it is refused with ``bound_handling="none"`` (the default fit has no rule
-for a parameter that starts on a bound) and fitted in one stage with ``"active_set"`` (module docstring, "Bound
-handling").  ``record["core_term"]`` states its value, sigma, whether it is on its bound and pinned, and the constants.
+start is its prior mean 0.  Its bounds (:attr:`FitSettings.core_bounds`, :data:`CORE_BOUNDS`): ``"positive"`` (default
+of the setting) bounds it to :data:`CORE_TERM_BOUNDS`; the start is then its lower bound, so it is refused with
+``bound_handling="none"`` (the default fit has no rule for a parameter that starts on a bound) and fitted in one stage
+with ``"active_set"`` (module docstring, "Bound handling").  ``"two_sided"`` gives it NO bounds: a Gaussian prior
+:data:`CORE_TERM_PRIOR` on a free real amplitude (a < 0 hollows the core current), allowed with
+``bound_handling="none"`` (the standard stopping tests and Laplace covariance; it can never sit on a bound).
+``record["core_term"]`` states its value, sigma, its bounds, whether it is on a bound and pinned, and the constants.
 
 The current corrections are three zero-net-current dipoles (:func:`.current_model.correction_shapes`); each
 amplitude ``a_corr_k`` is the fraction of Ip that dipole moves inward between its two lobes, and its prior
@@ -351,9 +356,12 @@ RAMP_LAGGED_RULE = (
 #: The OPTIONAL core term ``a_core`` (module docstring): prior (mean, sigma) in fractions of |Ip|.  HAND-SET, NOT
 #: APPROVED (the sigma equals the earlier design's provisional value; the mean 0 is the lower bound).
 CORE_TERM_PRIOR = (0.0, 0.010)
-#: Bounds of ``a_core``.  HAND-SET, NOT APPROVED: the lower bound 0 keeps the term to adding axis current; the upper
-#: one is that of the correction amplitudes.
+#: Bounds of ``a_core`` with ``core_bounds="positive"``.  HAND-SET, NOT APPROVED: the lower bound 0 keeps the term to
+#: adding axis current; the upper one is that of the correction amplitudes.
 CORE_TERM_BOUNDS = (0.0, 0.20)
+#: The bounds options of ``a_core`` (:attr:`FitSettings.core_bounds`): ``"positive"`` (:data:`CORE_TERM_BOUNDS`;
+#: needs ``bound_handling="active_set"``) or ``"two_sided"`` (no bounds; the prior alone).
+CORE_BOUNDS = ("positive", "two_sided")
 #: First Jacobian step of ``a_core``.  HAND-SET, NOT APPROVED (no derivation).
 CORE_TERM_STEP0 = 0.004
 #: Trust cap of one LM step in ``a_core`` (used when ``FitSettings.max_step`` names no ``a_core``; the default
@@ -387,6 +395,10 @@ PARAMETERS = {
                         "rho_c, returned over the whole plasma; not free by default; free only with bound_handling "
                         "'active_set'; prior, bounds, step and rho_c HAND-SET, NOT APPROVED"),
 }
+#: The note of ``a_core`` with ``core_bounds="two_sided"`` (:func:`_spec`).
+_CORE_NOTE_TWO_SIDED = ("OPTIONAL core term (current_model.core_term_shape): fraction of |Ip| in the axis lobe inside "
+                        "rho_c, returned over the whole plasma; not free by default; core_bounds 'two_sided': no "
+                        "bounds, the Gaussian prior alone; prior, step and rho_c HAND-SET, NOT APPROVED")
 
 #: How the plasma-current target of the forward solve is treated by a fit (:attr:`FitSettings.ip_target`).
 IP_TARGETS = ("fitted", "measured")
@@ -453,6 +465,9 @@ class FitSettings:
     # bound handling (BOUND_HANDLINGS, module docstring "Bound handling"): "none" (default) or "active_set" (an option
     # that CHANGES THE STOPPING CRITERION: tests, steps and final step on the free set of the gradient-sign rule)
     bound_handling: str = "none"
+    # bounds of the OPTIONAL core term a_core (CORE_BOUNDS, module docstring): "positive" (CORE_TERM_BOUNDS; needs
+    # bound_handling "active_set") or "two_sided" (no bounds, the prior alone); left out of as_dict when "positive"
+    core_bounds: str = "positive"
     # Moving anchor target (:func:`reconstruct`, "anchor_follow"), ON by default:
     anchor_follow: bool = True           # True (default): after the fit, move the anchor target toward the solved boundary and
     #                                      refit, while the fitted groups' chi^2 falls (the weight never changes)
@@ -515,9 +530,15 @@ class FitSettings:
             raise ValueError(f"ip_target must be one of {IP_TARGETS}")
         if self.bound_handling not in BOUND_HANDLINGS:
             raise ValueError(f"bound_handling must be one of {BOUND_HANDLINGS}")
-        if "a_core" in tuple(self.free) and self.bound_handling != "active_set":
-            raise ValueError("a_core (the core term) starts on its lower bound: it is free only with "
-                             "bound_handling='active_set'")
+        if self.core_bounds not in CORE_BOUNDS:
+            raise ValueError(f"core_bounds must be one of {CORE_BOUNDS}")
+        if self.core_bounds == "two_sided" and "a_core" in dict(self.bounds):
+            raise ValueError("core_bounds 'two_sided' gives a_core no bounds: bounds['a_core'] cannot be combined "
+                             "with it")
+        if ("a_core" in tuple(self.free) and self.core_bounds == "positive"
+                and self.bound_handling != "active_set"):
+            raise ValueError("a_core (the core term) with core_bounds 'positive' starts on its lower bound: it is "
+                             "free only with bound_handling='active_set' (or core_bounds='two_sided')")
         if not isinstance(self.anchor_follow, bool):
             raise ValueError("anchor_follow must be True or False")
         if not 0.0 < float(self.anchor_follow_fraction) <= 1.0:
@@ -561,6 +582,8 @@ class FitSettings:
             d.pop("stall_central_columns", None)
         if self.bound_handling == "none":
             d.pop("bound_handling", None)
+        if self.core_bounds == "positive":
+            d.pop("core_bounds", None)
         if self.ramp_rule != "held":
             # "off" and the default "auto": the rule is stated, the measure is not (under "auto" the fit record's
             # ramp block states the measure and the choice)
@@ -682,7 +705,11 @@ def _spec(name, settings):
     base = PARAMETERS[family]
     prior = settings.priors.get(family, base["prior"])
     bounds = settings.bounds.get(family, base["bounds"])
-    return dict(prior=tuple(prior), bounds=tuple(bounds), step0=base["step0"], unit=base["unit"], note=base["note"])
+    note = base["note"]
+    if family == "a_core" and getattr(settings, "core_bounds", "positive") == "two_sided":
+        # core_bounds "two_sided" (module docstring): no bounds on the core term, its Gaussian prior alone
+        bounds, note = (-np.inf, np.inf), _CORE_NOTE_TWO_SIDED
+    return dict(prior=tuple(prior), bounds=tuple(bounds), step0=base["step0"], unit=base["unit"], note=note)
 
 
 def _step_cap(name, settings):
@@ -2541,13 +2568,19 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
             # the OPTIONAL core term (module docstring): its value, sigma, bound and constants (a record only)
             jc = names.index("a_core")
             bp = ((rec.get("bounds") or {}).get("parameters") or {}).get("a_core") or {}
+            two_sided = settings.core_bounds == "two_sided"
             rec["core_term"] = dict(
                 a_core=float(th_b[jc]), sigma=(float(sig[jc]) if np.isfinite(sig[jc]) else None),
-                prior=list(model.spec("a_core", settings)["prior"]), bounds=[float(lo[jc]), float(hi[jc])],
-                at_bound=bp.get("at_bound"), pinned=bp.get("pinned"), rho_c=_cm.CORE_TERM_RHO_C,
+                prior=list(model.spec("a_core", settings)["prior"]),
+                bounds=(None if two_sided else [float(lo[jc]), float(hi[jc])]),
+                at_bound=bp.get("at_bound"), pinned=bp.get("pinned"),
+                rho_c=_cm.CORE_TERM_RHO_C,
                 step0=model.spec("a_core", settings)["step0"], max_step=float(cap[jc]), shape=_cm.CORE_TERM_SHAPE,
                 note="sigma None when pinned on a bound (one-sided posterior; record['bounds']); prior, bounds, step "
                      "and rho_c are hand-set and not approved")
+            if two_sided:
+                rec["core_term"].update(core_bounds="two_sided", covariance=(
+                    "no bounds: the Gaussian prior alone; sigma is the Laplace sigma of the default covariance"))
         par = model.to_params(center["theta"] if center is not None else th, names, base)
         if rec.get("ramp") is not None and rec["ramp"].get("choice") != "off":
             # the ramp-up term at the returned center (a record)

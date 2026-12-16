@@ -43,7 +43,10 @@ def test_tapered_weight_is_the_cell_average_of_its_shape():
             u = np.where(x < r_out, (1.0 - (x / r_out) ** 2) ** 2, 0.0)
             assert w[i] == pytest.approx(np.trapezoid(u, x) / (rf[i + 1] - rf[i]) if hasattr(np, "trapezoid")
                                          else np.trapz(u, x) / (rf[i + 1] - rf[i]), abs=1e-7)
-        assert np.all(w[rf[:-1] >= r_out] == 0.0) and w[0] == pytest.approx(1.0, abs=1e-3)
+        # zero outside the region; the axis cell's average is 1 - (2/3)(h/r)^2 + (1/5)(h/r)^4 (h its width)
+        h = rf[1] - rf[0]
+        assert np.all(w[rf[:-1] >= r_out] == 0.0)
+        assert w[0] == pytest.approx(1.0 - (2.0 / 3.0) * (h / r_out) ** 2 + 0.2 * (h / r_out) ** 4, rel=1e-13)
     with pytest.raises(ValueError):
         SAW.ResistiveFloor(None, 1.0, rho_inv=0.3, rho_faces=rf, rho_inner=0.1, mixing="tapered")
     with pytest.raises(ValueError):

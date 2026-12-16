@@ -1989,7 +1989,8 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, export_mesh=None, beam_descrip
     as True) or ``"clean"`` (one two-sided core amplitude with its Gaussian prior, bound handling "none", no mixing,
     the fixed radius, the sharp edge); recorded as ``record["core_mode"]`` with the resolved options
     @param core_options Keyword overrides of a named core-mode variant (``kinetic.fit.CORE_MODE_OPTIONS``: ``bounds``,
-    ``bound_handling``, ``radius``, ``mixing``, ``edge``; None: the variant as named); refused without a variant name
+    ``bound_handling``, ``radius``, ``mixing``, ``edge``, ``start``: "cold" or "staged", ``kinetic.fit.CORE_START_RULE``;
+    None: the variant as named); refused without a variant name
     @param floor_edge ``"sharp"`` (default): the q floor's conductivity cap with its corner.  ``"smooth"``: the
     NON-DEFAULT smooth edge (``kinetic.current_model.CurrentModelSettings.floor_edge``, ``kinetic.sawtooth`` eq. F3),
     applied to the model settings (with ``core_mode`` as well); recorded as ``record["floor_options"]``

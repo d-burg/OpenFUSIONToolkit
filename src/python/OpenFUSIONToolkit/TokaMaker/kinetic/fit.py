@@ -364,6 +364,17 @@ CORE_TERM_BOUNDS = (0.0, 0.20)
 #: The bounds options of ``a_core`` (:attr:`FitSettings.core_bounds`): ``"positive"`` (:data:`CORE_TERM_BOUNDS`;
 #: needs ``bound_handling="active_set"``) or ``"two_sided"`` (no bounds; the prior alone).
 CORE_BOUNDS = ("positive", "two_sided")
+#: How a fit with the core term free starts (:attr:`FitSettings.core_start`): ``"cold"`` (default; the fit as before
+#: the option) or ``"staged"`` (:data:`CORE_START_RULE`).
+CORE_STARTS = ("cold", "staged")
+#: The rule of ``core_start="staged"`` (recorded with the fit, ``record["core_start"]``).
+CORE_START_RULE = (
+    "two stages, each a whole fit under the same settings, stopping tests and keep rule of the moving anchor target: "
+    "(1) the base model, a_core not free (no core term), from the given start; (2) a_core free from 0, from the base "
+    "stage's accepted center, parameters and anchor target.  The second stage continues the base stage's moving "
+    "anchor target: its moves count against the same cap, and the significance rule's remaining tension, first-fit "
+    "t_iso and charged dof are carried over (charged dof are subtracted in the returned fit).  The ramp rule 'auto' is "
+    "decided once, by the base stage.  The returned fit is the second stage's; the base stage's numbers are recorded")
 #: First Jacobian step of ``a_core``.  HAND-SET, NOT APPROVED (no derivation).
 CORE_TERM_STEP0 = 0.004
 #: Trust cap of one LM step in ``a_core`` (used when ``FitSettings.max_step`` names no ``a_core``; the default
@@ -470,6 +481,9 @@ class FitSettings:
     # bounds of the OPTIONAL core term a_core (CORE_BOUNDS, module docstring): "positive" (CORE_TERM_BOUNDS; needs
     # bound_handling "active_set") or "two_sided" (no bounds, the prior alone); left out of as_dict when "positive"
     core_bounds: str = "positive"
+    # start of a fit with a_core free (CORE_STARTS): "cold" (default) or "staged" (CORE_START_RULE); left out of
+    # as_dict when "cold"
+    core_start: str = "cold"
     # Moving anchor target (:func:`reconstruct`, "anchor_follow"), ON by default:
     anchor_follow: bool = True           # True (default): after the fit, move the anchor target toward the solved boundary and
     #                                      refit, while the fitted groups' chi^2 falls (the weight never changes)
@@ -541,6 +555,10 @@ class FitSettings:
                 and self.bound_handling != "active_set"):
             raise ValueError("a_core (the core term) with core_bounds 'positive' starts on its lower bound: it is "
                              "free only with bound_handling='active_set' (or core_bounds='two_sided')")
+        if self.core_start not in CORE_STARTS:
+            raise ValueError(f"core_start must be one of {CORE_STARTS}")
+        if self.core_start == "staged" and "a_core" not in tuple(self.free):
+            raise ValueError("core_start 'staged' stages the core term: it needs a_core in free")
         if not isinstance(self.anchor_follow, bool):
             raise ValueError("anchor_follow must be True or False")
         if not 0.0 < float(self.anchor_follow_fraction) <= 1.0:
@@ -586,6 +604,8 @@ class FitSettings:
             d.pop("bound_handling", None)
         if self.core_bounds == "positive":
             d.pop("core_bounds", None)
+        if self.core_start == "cold":
+            d.pop("core_start", None)
         if self.ramp_rule != "held":
             # "off" and the default "auto": the rule is stated, the measure is not (under "auto" the fit record's
             # ramp block states the measure and the choice)
@@ -1754,22 +1774,74 @@ def placement_fit_record(kin, fr):
 def _reconstruct_entry(fm, kin, src, cfg, settings, params0, start, initial_profiles, label, speed):
     """The body of :func:`reconstruct` for one set of kinetic inputs."""
     st = settings or FitSettings()
-    kw = dict(label=label, speed=speed)
     drop = _apply_anchor_drop(fm, st)
-    if not st.anchor_follow:
-        fr = _reconstruct_checked(fm, kin, src, cfg, settings=settings, params0=params0, start=start,
-                                  initial_profiles=initial_profiles, **kw)
-    else:
-        base = replace(st, anchor_follow=False, anchor_follow_defer_final_jacobian=False)
+
+    def chain(given, s, p0, s0, prof, lab, carry=None):
+        if not s.anchor_follow:
+            return _reconstruct_checked(fm, kin, src, cfg, settings=given, params0=p0, start=s0, initial_profiles=prof,
+                                        label=lab, speed=speed)
+        base = replace(s, anchor_follow=False, anchor_follow_defer_final_jacobian=False)
         # the moves of the anchor target and everything else between the fits run under the fit's own speed options
         # (the default SpeedSettings() when none is given), as the fits do: the same values bit for bit, the indexed
         # point location instead of the plain scan in the boundary crossings
         with _speed.speed_scope(_speed.effective(speed)):
-            fr = _follow_anchor(fm, kin, src, cfg, base, st, params0, start, initial_profiles, label, speed)
+            return _follow_anchor(fm, kin, src, cfg, base, s, p0, s0, prof, lab, speed, carry=carry)
+    if st.core_start == "staged":
+        fr = _staged_core_start(fm, chain, st, params0, start, initial_profiles, label)
+    else:
+        fr = chain(settings, st, params0, start, initial_profiles, label)
     if drop is not None and isinstance(getattr(fr, "record", None), dict):
         fr.record["anchor_xpoint_drop"] = drop
     if isinstance(getattr(fr, "record", None), dict):
         fr.record["flags"] = fit_flags(fr.record, st)
+    return fr
+
+
+def _staged_core_start(fm, chain, st, params0, start, initial_profiles, label):
+    """``FitSettings.core_start = "staged"`` (:data:`CORE_START_RULE`): the base stage, then the fit with a_core free
+    from the base stage's accepted center; ``chain(given, settings, params0, start, initial_profiles, label, carry)``
+    is one whole fit with its moving anchor target (:func:`_reconstruct_entry`)."""
+    t0, n0 = time.perf_counter(), fm.n_solves
+    base_st = replace(st, core_start="cold", free=tuple(n for n in st.free if n != "a_core"))
+    fr0 = chain(base_st, base_st, params0, start, initial_profiles, f"{label}:base")
+    n_base, w_base = fm.n_solves - n0, round(time.perf_counter() - t0, 2)
+    r0 = fr0.record if isinstance(getattr(fr0, "record", None), dict) else {}
+    c0 = r0.get("center")
+    from_base = isinstance(c0, dict) and c0.get("snap") is not None
+    if from_base:
+        # the base stage's accepted center (the solver may hold the state of a later solve); its anchor target is
+        # where the base stage left it
+        fm.restore(c0["snap"])
+        if c0.get("probe_correction") is not None:
+            fm.probe_correction = np.array(c0["probe_correction"], float)
+        s1, p1, prof1 = fm.snapshot(), dict(fr0.params), None
+    else:
+        s1, p1, prof1 = start, params0, initial_profiles
+    full, ramp0 = _ramp_after_first_fit(replace(st, core_start="cold"), fr0)
+    af0 = r0.get("anchor_follow") or {}
+    carry = None
+    if st.anchor_follow and af0:
+        kept = [x for x in af0.get("steps") or [] if x.get("step", 0) > 0 and x.get("kept")]
+        sg = af0.get("significance") or {}
+        carry = dict(moves_kept=len(kept), t_iso=sg.get("t_iso"),
+                     r=float(kept[-1].get("r_after", 1.0)) if kept else 1.0,
+                     dof_charged=float(sum(float(x.get("k_eff") or 0.0) for x in kept)))
+    t1, n1 = time.perf_counter(), fm.n_solves
+    fr = chain(full, full, p1, s1, prof1, label, carry=carry)
+    _ramp_final_record(fr, ramp0)
+    if not isinstance(getattr(fr, "record", None), dict):
+        return fr
+    ch0, ch = r0.get("chi2") or getattr(fr0, "chi2", None) or {}, getattr(fr, "chi2", None) or {}
+    fr.record["settings"] = st.as_dict()
+    fr.record["core_start"] = dict(
+        start="staged", rule=CORE_START_RULE, from_base_center=bool(from_base), carried=carry,
+        base=dict(status=fr0.status, free=list(getattr(fr0, "free", None) or r0.get("free") or []),
+                  objective=ch0.get("objective"), data=ch0.get("data"), prior=ch0.get("prior"), n_solves=n_base,
+                  wall_s=w_base, moves_kept=af0.get("n_moves_kept"), anchor_stop=af0.get("stop"),
+                  params={k: v for k, v in dict(fr0.params or {}).items()}),
+        final=dict(status=fr.status, objective=ch.get("objective"), data=ch.get("data"), prior=ch.get("prior"),
+                   n_solves=fm.n_solves - n1, wall_s=round(time.perf_counter() - t1, 2)),
+        n_solves_total=fm.n_solves - n0, wall_s_total=round(time.perf_counter() - t0, 2))
     return fr
 
 
@@ -2062,9 +2134,11 @@ def _move_diagnostics(target_before, target_after, move, n_solves, wall_s):
                 units="m; points rounded to 0.01 mm; refit solves and wall time without a deferred final Jacobian")
 
 
-def _follow_anchor(fm, kin, src, cfg, base, st, params0, start, initial_profiles, label, speed):
+def _follow_anchor(fm, kin, src, cfg, base, st, params0, start, initial_profiles, label, speed, carry=None):
     """The moving anchor target of :func:`reconstruct` (``FitSettings.anchor_follow``; with
-    ``anchor_follow_defer_final_jacobian``, the final Jacobian of the returned fit only)."""
+    ``anchor_follow_defer_final_jacobian``, the final Jacobian of the returned fit only).  ``carry`` (the second stage
+    of ``core_start="staged"``, :data:`CORE_START_RULE`): the moves kept before, the significance rule's ``t_iso``,
+    remaining tension ``r`` and charged dof, continued here."""
     t0, n0 = time.perf_counter(), fm.n_solves
     defer = bool(st.anchor_follow_defer_final_jacobian)
     box = {}
@@ -2106,6 +2180,10 @@ def _follow_anchor(fm, kin, src, cfg, base, st, params0, start, initial_profiles
             pass
         sigrec = dict(rule_name="significance", alpha=float(st.anchor_keep_alpha), t_iso=t_iso,
                       noise_factor=float(st.noise_factor), r=1.0, dof_charged=0.0)
+        if carry is not None:
+            sigrec.update(r=float(carry["r"]), dof_charged=float(carry["dof_charged"]))
+            if carry.get("t_iso") is not None:
+                sigrec["t_iso"] = float(carry["t_iso"])
         rec.update(rule=ANCHOR_SIGNIFICANCE_RULE, significance=sigrec)
         steps[0].update(boundary=_boundary_brief(fr), **_target_record(fm))
     # the kept fits in order (deferred final Jacobians only): (step, result, deferral box, anchor target, start box)
@@ -2117,7 +2195,10 @@ def _follow_anchor(fm, kin, src, cfg, base, st, params0, start, initial_profiles
                  moves_may_start=_moves_may_start(fr.status, st),
                  by_option=bool(fr.status not in CONVERGED_STATUSES and _moves_may_start(fr.status, st)))
     rec["first_fit"] = first
-    for k in range(1, int(st.anchor_follow_max_steps) + 1):
+    if carry is not None:
+        rec["carried"] = dict(carry, note="continued from the base stage (FitSettings.core_start 'staged')")
+    n_max = int(st.anchor_follow_max_steps) - (0 if carry is None else int(carry["moves_kept"]))
+    for k in range(1, n_max + 1):
         if fr.status not in CONVERGED_STATUSES and not (k == 1 and first["moves_may_start"]):
             stop = f"the fit before move {k} is not converged ({fr.status})"
             break
@@ -2200,7 +2281,7 @@ def _follow_anchor(fm, kin, src, cfg, base, st, params0, start, initial_profiles
             # the status as the step states it (a deferred final Jacobian that failed changes it, as by default)
             x["fit_brief"] = dict(briefs[x["step"]], status=x["status"])
     if sig:
-        _anchor_dof_and_note(fr, steps, sigrec)
+        _anchor_dof_and_note(fr, steps, sigrec, 0.0 if carry is None else float(carry["dof_charged"]))
     if isinstance(getattr(fr, "record", None), dict):
         fr.record["anchor_follow"] = rec
     _ramp_final_record(fr, ramp0)
@@ -2310,9 +2391,10 @@ def _solver_drop_record(fm, fr, new, move, sigrec, st, c_old, c_new, thresholds=
     return out
 
 
-def _anchor_dof_and_note(fr, steps, sigrec):
-    """The boundary's freedom of the kept moves in the returned fit's dof, and the covariance note."""
-    kd = float(sum(float(x.get("k_eff") or 0.0) for x in steps[1:] if x.get("kept")))
+def _anchor_dof_and_note(fr, steps, sigrec, kd0=0.0):
+    """The boundary's freedom of the kept moves in the returned fit's dof (with ``kd0`` charged before, the base
+    stage of ``core_start="staged"``), and the covariance note."""
+    kd = float(kd0) + float(sum(float(x.get("k_eff") or 0.0) for x in steps[1:] if x.get("kept")))
     sigrec["dof_charged"] = kd
     ch = getattr(fr, "chi2", None)
     if isinstance(ch, dict) and "dof" in ch:
@@ -3432,9 +3514,10 @@ CORE_MODE = dict(bound_handling="active_set", free_added=("a_core",), floor_mixi
 #: The options of a core-mode variant and their values (:func:`core_mode_settings`): ``bounds`` (the core term's
 #: bounds, :attr:`FitSettings.core_bounds`), ``bound_handling`` (:attr:`FitSettings.bound_handling`), ``radius`` (the
 #: core term's radius, ``current_model.CurrentModelSettings.core_radius``), ``mixing`` (the q floor's mixing,
-#: ``floor_mixing``) and ``edge`` (the q floor's edge, ``floor_edge``).
+#: ``floor_mixing``), ``edge`` (the q floor's edge, ``floor_edge``) and ``start`` (:attr:`FitSettings.core_start`;
+#: not part of a variant: "cold" unless given).
 CORE_MODE_OPTIONS = dict(bounds=CORE_BOUNDS, bound_handling=BOUND_HANDLINGS, radius=_cm.CORE_RADII,
-                         mixing=_saw.FLOOR_MIXINGS, edge=_saw.FLOOR_EDGES)
+                         mixing=_saw.FLOOR_MIXINGS, edge=_saw.FLOOR_EDGES, start=CORE_STARTS)
 #: The named variants of the core mode (NON-DEFAULT; none approved).  ``"legacy"``: :data:`CORE_MODE` (the positive
 #: core amplitude under the active set, the tapered mixing, the fixed radius, the sharp edge).  ``"clean"``: one fitted
 #: two-sided core amplitude with its Gaussian prior, the default stopping tests and covariance (bound handling
@@ -3472,7 +3555,7 @@ def core_mode_settings(fit_settings=None, model_settings=None, variant=None, **o
     ``a_core`` added to ``free``, ``model_settings`` (None: the defaults) with ``floor_mixing="tapered"``, everything
     else as given.  ``variant`` a name of :data:`CORE_MODE_VARIANTS` (with keyword overrides,
     :func:`core_mode_options`): ``a_core`` added to ``free`` and every option of the variant set (bounds, bound
-    handling, radius, mixing, edge).  Returns ``(fit_settings, model_settings)``."""
+    handling, radius, mixing, edge; ``start`` when given).  Returns ``(fit_settings, model_settings)``."""
     fs = fit_settings if fit_settings is not None else FitSettings()
     free = tuple(fs.free) + tuple(n for n in CORE_MODE["free_added"] if n not in tuple(fs.free))
     ms = model_settings if model_settings is not None else _cm.CurrentModelSettings()
@@ -3481,7 +3564,8 @@ def core_mode_settings(fit_settings=None, model_settings=None, variant=None, **o
         ms = replace(ms, floor_mixing=CORE_MODE["floor_mixing"])
         return fs, ms
     o = core_mode_options("legacy" if variant is None else variant, **options)
-    fs = replace(fs, bound_handling=o["bound_handling"], core_bounds=o["bounds"], free=free)
+    fs = replace(fs, bound_handling=o["bound_handling"], core_bounds=o["bounds"], free=free,
+                 core_start=o.get("start", "cold"))
     ms = replace(ms, floor_mixing=o["mixing"], floor_edge=o["edge"], core_radius=o["radius"])
     return fs, ms
 

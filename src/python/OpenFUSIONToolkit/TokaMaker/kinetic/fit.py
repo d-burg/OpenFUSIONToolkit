@@ -235,6 +235,42 @@ Robustness options (NON-DEFAULT; off by default, and with them off the fit is th
 
 ``record["robustness"]`` (present only when an option is set) says which options were in effect and what they did.
 
+Bound handling (:attr:`FitSettings.bound_handling`, :data:`BOUND_HANDLINGS`; ``"none"`` by default, the fit described
+above, bit for bit).  ``"active_set"`` is an OPTION that CHANGES THE STOPPING CRITERION (not approved as a default):
+
+* pinned set: parameter j is pinned at a center when it sits ON a bound (``theta_j <= lo_j`` or ``theta_j >= hi_j``;
+  exact comparisons, no tolerance: theta is clipped to the bounds at the start and after every step, so a bound that
+  acts leaves the value exactly on it) and the descent direction ``-g_j`` points out of the box (``g_j > 0`` at the
+  lower bound, ``g_j < 0`` at the upper one; ``g = J_a^T r``).  ``g_j == 0`` is NOT pinned: no first-order force
+  holds the parameter on the bound (zero multiplier), so it keeps the full problem's step; this also makes a center
+  with ``g = 0`` in a bound parameter the default fit's step.  The set is recomputed from (theta, g) at every use;
+  it has no memory;
+* step (:func:`active_set_step`): the step 4 above on the free rows and columns only (``(A_FF + lambda
+  diag(A_FF)) delta_F = -g_F``, the same whole-vector shrink to the trust caps on F), ``delta = 0`` in the pinned
+  ones.  A free parameter on a bound whose solved component points out of the box (inward gradient, outward coupled
+  Newton component) is added to the held set and the free solve repeated (the held set only grows; at most n
+  repeats); with no parameter on a bound the step is the default step bit for bit.  A step that is zero in every
+  component (everything held) is not tried: lambda is raised without a solve, as when the step did not change, and a
+  fit in which no trial descends up to ``lm_lambda_max`` stalls as before (its note counts the zero steps);
+* stopping tests (:func:`stopping_tests`): (a)-(c) with the same values on the free set F of the gradient-sign rule:
+  the undamped step ``-A_FF^-1 g_F`` in the conditional sigmas ``sqrt(diag(A_FF^-1))``, the decrement
+  ``g_F^T A_FF^-1 g_F``; a pinned parameter's step is 0.  Every parameter pinned: test (a) holds (the first-order
+  conditions of the bounded problem hold).  EVERY stopping record carries both verdicts (``verdicts``: ``full`` = the
+  tests of the default definition, ``free_set``, ``decided_by``); under ``"none"`` the full tests decide and the free-
+  set verdict is recorded whenever a parameter is pinned;
+* final Gauss-Newton step: ``-A_FF^-1 g_F`` on F, 0 in the pinned parameters, clipped to the bounds; the acceptance
+  rule is unchanged;
+* Jacobian columns: when the first step of a column fails and the opposite step leaves the bounds, the same direction
+  is tried at 0.5 and then 0.25 of the step (each attempt recorded with its own step and status); a shrunk column is
+  kept and not grown (growth would return to a step known to fail).  It acts only on the first step of a column;
+* covariance and degrees of freedom (``record["bounds"]``, :data:`BOUND_RECORD_RULE`): at the returned center the
+  pinned parameters (gradient-sign rule, the final consistent Jacobian) are held at their bounds: the covariance of
+  the free ones is ``(A_FF)^-1`` (conditional on the pinned values), the pinned rows and columns and sigmas are NaN
+  (a parameter on a bound has a one-sided posterior; no Gaussian sigma is reported, the record flags it and keeps
+  the unconstrained Laplace sigma for reference), and a pinned parameter is not counted in ``n_params`` and the
+  degrees of freedom.  Under ``"none"`` the covariance is the default one; ``record["bounds"]`` is present whenever a
+  parameter ends on a bound.
+
 @authors Daniel Burgess
 @date November 2026
 @ingroup doxy_oft_python
@@ -334,6 +370,24 @@ IP_TARGETS = ("fitted", "measured")
 #: own signed step (the first try used +1; -1 is the opposite step, as a failed column's retry takes).
 NOISE_RETRY_STEPS = (-1.0,)
 
+#: How parameters on their bounds are handled (:attr:`FitSettings.bound_handling`, module docstring "Bound
+#: handling"): ``"none"`` (default; the fit as before the option) or ``"active_set"`` (an option that changes the
+#: stopping criterion: tests, step and final step on the free set of the gradient-sign rule).
+BOUND_HANDLINGS = ("none", "active_set")
+#: Shrink factors of a column's first step when its solve failed and the opposite step leaves the bounds
+#: (``bound_handling="active_set"`` only; module docstring "Bound handling").
+COLUMN_SHRINK_STEPS = (0.5, 0.25)
+#: What ``record["bounds"]`` states (recorded with it).
+BOUND_RECORD_RULE = (
+    "at_bound: the returned value equals a bound exactly (theta is clipped to the bounds, so a bound that acts leaves "
+    "the value on it); pinned: on a bound with the descent direction -g pointing out of the box (g = J_a^T r of the "
+    "final consistent Jacobian; g == 0 is not pinned).  bound_handling 'active_set': the covariance of the free "
+    "parameters is (A_FF)^-1, conditional on the pinned ones held at their bounds; a pinned parameter's sigma, row "
+    "and column are NaN (one-sided posterior: no Gaussian sigma; laplace_sigma_unconstrained is the unconstrained "
+    "quadratic model's value, for reference only) and it is not counted in n_params or the degrees of freedom.  "
+    "bound_handling 'none': the covariance, sigma and degrees of freedom are the default ones (unconstrained Laplace "
+    "values, every parameter counted)")
+
 @dataclass
 class FitSettings:
     """Free parameters, priors and the algorithm's settings (all recorded; all decisions)."""
@@ -370,6 +424,9 @@ class FitSettings:
     noise_retries: int = 0               # 1: a failed noise re-solve is repeated once from a stated other state
     stall_diagnostics: bool = False      # True: at a stall, RECORD central-column tests and the noise at the center
     stall_central_columns: bool = False  # True: at a stall, the same stopping tests and steps on central columns once
+    # bound handling (BOUND_HANDLINGS, module docstring "Bound handling"): "none" (default) or "active_set" (an option
+    # that CHANGES THE STOPPING CRITERION: tests, steps and final step on the free set of the gradient-sign rule)
+    bound_handling: str = "none"
     # Moving anchor target (:func:`reconstruct`, "anchor_follow"), ON by default:
     anchor_follow: bool = True           # True (default): after the fit, move the anchor target toward the solved boundary and
     #                                      refit, while the fitted groups' chi^2 falls (the weight never changes)
@@ -430,6 +487,8 @@ class FitSettings:
             raise ValueError("stall_central_columns must be True or False")
         if self.ip_target not in IP_TARGETS:
             raise ValueError(f"ip_target must be one of {IP_TARGETS}")
+        if self.bound_handling not in BOUND_HANDLINGS:
+            raise ValueError(f"bound_handling must be one of {BOUND_HANDLINGS}")
         if not isinstance(self.anchor_follow, bool):
             raise ValueError("anchor_follow must be True or False")
         if not 0.0 < float(self.anchor_follow_fraction) <= 1.0:
@@ -471,6 +530,8 @@ class FitSettings:
         # the options below are recorded only when in use, so the default record is as before they existed
         if not self.stall_central_columns:
             d.pop("stall_central_columns", None)
+        if self.bound_handling == "none":
+            d.pop("bound_handling", None)
         if self.ramp_rule != "held":
             # "off" and the default "auto": the rule is stated, the measure is not (under "auto" the fit record's
             # ramp block states the measure and the choice)
@@ -1065,15 +1126,52 @@ def _same_index(a, b):
     return len(a) == len(b) and all(x == y for x, y in zip(a, b))
 
 
-def lm_step(A, g, lam, cap):
+def lm_step(A, g, lam, cap, held=None):
     """Damped Gauss-Newton step ``(A + lam diag(A)) delta = -g`` shrunk as a whole to the trust caps.
-    Returns ``(delta, capped)``."""
-    Ad = A + lam * np.diag(np.maximum(np.diag(A), 1e-12))
-    delta = -np.linalg.solve(Ad, g)
-    scale = float(np.max(np.abs(delta) / cap)) if np.any(delta) else 0.0
-    if scale > 1.0:
-        return delta / scale, True
-    return delta, False
+    Returns ``(delta, capped)``.  ``held`` (optional boolean mask): those components are 0 and the step is made on the
+    other rows and columns (``bound_handling="active_set"``); with no component held it is the step above, bit for
+    bit."""
+    if held is None or not np.any(held):
+        Ad = A + lam * np.diag(np.maximum(np.diag(A), 1e-12))
+        delta = -np.linalg.solve(Ad, g)
+        scale = float(np.max(np.abs(delta) / cap)) if np.any(delta) else 0.0
+        if scale > 1.0:
+            return delta / scale, True
+        return delta, False
+    free = ~np.asarray(held, bool)
+    delta = np.zeros(len(g), dtype=float)
+    if not np.any(free):
+        return delta, False
+    Af = A[np.ix_(free, free)]
+    df, capped = lm_step(Af, np.asarray(g, float)[free], lam, np.asarray(cap, float)[free])
+    delta[free] = df
+    return delta, capped
+
+
+def kkt_pinned(theta, g, lo, hi):
+    """Mask of the parameters pinned on a bound by the gradient-sign rule (module docstring, "Bound handling"): on the
+    bound (exact comparison: theta is clipped to the bounds) with the descent direction ``-g`` pointing out of the
+    box (``g > 0`` at the lower bound, ``g < 0`` at the upper one).  ``g == 0`` is not pinned (zero multiplier)."""
+    th, gv = np.asarray(theta, float), np.asarray(g, float)
+    return ((th <= np.asarray(lo, float)) & (gv > 0.0)) | ((th >= np.asarray(hi, float)) & (gv < 0.0))
+
+
+def active_set_step(A, g, lam, cap, theta, lo, hi):
+    """The LM step of ``bound_handling="active_set"`` (module docstring, "Bound handling"): :func:`lm_step` with the
+    pinned parameters (:func:`kkt_pinned`) held at 0; a free parameter on a bound whose solved component points out
+    of the box is added to the held set and the step solved again (the set only grows).  Returns ``(delta, capped,
+    held, held_by_gradient)`` (boolean masks)."""
+    th = np.asarray(theta, float)
+    at_lo, at_hi = th <= np.asarray(lo, float), th >= np.asarray(hi, float)
+    by_gradient = kkt_pinned(th, g, lo, hi)
+    held = by_gradient.copy()
+    for _ in range(len(g) + 1):
+        delta, capped = lm_step(A, g, lam, cap, held)
+        out = ~held & ((at_lo & (delta < 0.0)) | (at_hi & (delta > 0.0)))
+        if not np.any(out):
+            break
+        held = held | out
+    return delta, capped, held, by_gradient
 
 
 def broyden_update(J, s, dr, scale):
@@ -1112,20 +1210,65 @@ def broyden_refresh_reason(has_jacobian, it, age, last_entry, settings):
     return None
 
 
-def stopping_tests(A, g, settings, noise_chi2, history):
+def stopping_tests(A, g, settings, noise_chi2, history, pinned=None, decide="full"):
     """The stated stopping criteria at a center with a FRESH Jacobian (module docstring).
 
     ``A = J_a^T J_a`` (data and prior rows), ``g = J_a^T r``.  Returns a dict with the undamped
     Gauss-Newton step in posterior sigmas, the Newton decrement ``g^T A^-1 g`` (the predicted chi^2
-    decrease of that step), the last relative chi^2 decreases, and which criterion (if any) holds."""
-    try:
-        Ainv = np.linalg.inv(A)
-        dgn = -Ainv @ g
-        post = np.sqrt(np.maximum(np.diag(Ainv), 0.0))
-        step_sig = np.abs(dgn) / np.where(post > 0, post, np.inf)
-        dec = float(g @ Ainv @ g)
-    except np.linalg.LinAlgError:
-        return dict(converged=False, reason="J^T J singular")
+    decrease of that step), the last relative chi^2 decreases, and which criterion (if any) holds.
+
+    ``pinned`` (optional boolean mask, :func:`kkt_pinned`; module docstring "Bound handling"): the tests are made
+    twice, on the full problem (the default definition) and on the free set (the pinned parameters held: step
+    ``-A_FF^-1 g_F`` in conditional sigmas, decrement ``g_F^T A_FF^-1 g_F``, a pinned parameter's step 0; every
+    parameter pinned: test (a) holds); ``decide`` ("full" or "free_set") says whose verdict is returned, and
+    ``verdicts`` records both.  Without ``pinned`` this is the default test, bit for bit."""
+    full = _stopping_verdict(A, g, settings, noise_chi2, history)
+    if pinned is None:
+        return full
+    if decide not in ("full", "free_set"):
+        raise ValueError("decide must be 'full' or 'free_set'")
+    pin = np.asarray(pinned, bool)
+    free = _stopping_verdict(A, g, settings, noise_chi2, history, pinned=pin)
+    out = dict(free if decide == "free_set" else full)
+    out["verdicts"] = dict(decided_by=decide, pinned=[int(i) for i in np.flatnonzero(pin)],
+                           full=_verdict_brief(full), free_set=_verdict_brief(free))
+    return out
+
+
+def _verdict_brief(st):
+    """One verdict of :func:`stopping_tests` in brief (for ``verdicts``)."""
+    gs = st.get("gn_step_sigma")
+    return dict(converged=bool(st.get("converged")), test=st.get("test") if st.get("converged") else None,
+                newton_decrement=st.get("newton_decrement"), gn_step_sigma=gs,
+                gn_step_sigma_max=(float(max(gs)) if gs else None), reason=st.get("reason"))
+
+
+def _stopping_verdict(A, g, settings, noise_chi2, history, pinned=None):
+    """One verdict of the stopping tests (:func:`stopping_tests`): on every parameter, or with ``pinned`` on the
+    free set only."""
+    if pinned is not None:
+        free = ~pinned
+        step_sig = np.zeros(len(g), dtype=float)
+        dec = 0.0
+        if np.any(free):
+            try:
+                Ainv = np.linalg.inv(A[np.ix_(free, free)])
+                gf = np.asarray(g, float)[free]
+                dgn = -Ainv @ gf
+                post = np.sqrt(np.maximum(np.diag(Ainv), 0.0))
+                step_sig[free] = np.abs(dgn) / np.where(post > 0, post, np.inf)
+                dec = float(gf @ Ainv @ gf)
+            except np.linalg.LinAlgError:
+                return dict(converged=False, reason="J^T J singular on the free set")
+    else:
+        try:
+            Ainv = np.linalg.inv(A)
+            dgn = -Ainv @ g
+            post = np.sqrt(np.maximum(np.diag(Ainv), 0.0))
+            step_sig = np.abs(dgn) / np.where(post > 0, post, np.inf)
+            dec = float(g @ Ainv @ g)
+        except np.linalg.LinAlgError:
+            return dict(converged=False, reason="J^T J singular")
     grad_floor = max(settings.grad_tol_chi2, settings.noise_factor * noise_chi2)
     rel = [h for h in history[-settings.chi2_rel_window:]]
     out = dict(gn_step_sigma=step_sig.tolist(), newton_decrement=dec, grad_floor=grad_floor,
@@ -1146,6 +1289,11 @@ def stopping_tests(A, g, settings, noise_chi2, history):
                              f"< {settings.chi2_rel_tol:g} (relative) and the GN step is < 1 sigma")
     else:
         out.update(converged=False)
+    if pinned is not None:
+        out["tests_on"] = (f"the free set (bound_handling: {int(np.count_nonzero(pinned))} parameter(s) pinned on a "
+                           f"bound held; conditional sigmas)")
+        if out.get("criterion"):
+            out["criterion"] += " [on the free set]"
     return out
 
 
@@ -1175,12 +1323,16 @@ def stopping_summary(status, stop, log):
         within.append("test (b) held only through its noise-scaled floor")
     if fgn.get("kept_with_chi2_increase"):
         within.append("final Gauss-Newton step kept with a chi^2 increase")
-    return dict(status=status, within_noise_reasons=within, test=st.get("test") if st.get("converged") else None,
-                criterion=st.get("criterion") if st.get("converged") else None,
-                grad_floor=st.get("grad_floor"), grad_floor_fixed=st.get("grad_floor_fixed"),
-                grad_floor_noise=st.get("grad_floor_noise"), grad_floor_noise_scaled=st.get("grad_floor_noise_scaled"),
-                newton_decrement=st.get("newton_decrement"), gn_step_sigma=st.get("gn_step_sigma"),
-                final_gn_step=fgn)
+    out = dict(status=status, within_noise_reasons=within, test=st.get("test") if st.get("converged") else None,
+               criterion=st.get("criterion") if st.get("converged") else None,
+               grad_floor=st.get("grad_floor"), grad_floor_fixed=st.get("grad_floor_fixed"),
+               grad_floor_noise=st.get("grad_floor_noise"), grad_floor_noise_scaled=st.get("grad_floor_noise_scaled"),
+               newton_decrement=st.get("newton_decrement"), gn_step_sigma=st.get("gn_step_sigma"),
+               final_gn_step=fgn)
+    if st.get("verdicts") is not None:
+        # bound handling (module docstring): both verdicts of the stopping tests that ended the fit
+        out["verdicts"] = st["verdicts"]
+    return out
 
 
 def _posterior_sigma(A):
@@ -1210,6 +1362,11 @@ def _tests_brief(st):
                grad_floor=st.get("grad_floor"), gn_step_sigma_max=(float(max(gs)) if gs else None))
     if st.get("reason"):
         out["reason"] = st["reason"]
+    v = st.get("verdicts")
+    if v is not None:
+        out["verdicts"] = dict(decided_by=v.get("decided_by"), pinned=v.get("pinned"),
+                               full_test=(v.get("full") or {}).get("test"),
+                               free_set_test=(v.get("free_set") or {}).get("test"))
     return out
 
 
@@ -2343,6 +2500,12 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                         if col.get("noise_limited"):
                             info_flags[col["name"]] = "no information: column at the noise floor after the step growths"
                     rec["covariance_column_flags"] = info_flags
+        th_b = center["theta"] if center is not None else th
+        on_bound = (th_b <= lo) | (th_b >= hi)
+        if len(names) and (settings.bound_handling == "active_set" or np.any(on_bound)):
+            # bound handling (module docstring, BOUND_RECORD_RULE): at-bound / pinned record; under "active_set" the
+            # conditional covariance and the degrees of freedom without the pinned parameters
+            cov, sig, chi = _bounds_record(rec, names, th_b, lo, hi, settings, center, J, model, cov, sig, chi)
         par = model.to_params(center["theta"] if center is not None else th, names, base)
         if rec.get("ramp") is not None and rec["ramp"].get("choice") != "off":
             # the ramp-up term at the returned center (a record)
@@ -2600,6 +2763,7 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
         h = model.spec(n, settings)["step0"]
         info = dict(name=n, attempts=[])
         kept = None             # the signed step of the column in J[:, j] (None: no column yet)
+        shrunk = False          # bound handling: the column's first step was shrunk after a failed solve
         for gi in range(settings.max_step_growths + 1):
             tj = c["theta"].copy()
             at_bound = False
@@ -2626,6 +2790,20 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                 tj = c["theta"].copy()
                 tj[j] += direction * h
                 rj, why, extra_state = solve_col(c, tj, f"{lab}:col{j}:opp")
+            elif rj is None and active and gi == 0:
+                # bound handling (module docstring): the first step failed and the opposite step leaves the bounds:
+                # the same direction at COLUMN_SHRINK_STEPS of the step, each attempt recorded with its own step
+                h_first = h
+                for shrink in COLUMN_SHRINK_STEPS:
+                    info["attempts"].append(dict(h=direction * h, status=why, retried_shrunk=True))
+                    h = h_first * shrink
+                    tj = c["theta"].copy()
+                    tj[j] += direction * h
+                    rj, why, extra_state = solve_col(c, tj, f"{lab}:col{j}:shrunk{shrink:g}")
+                    if rj is not None:
+                        shrunk = True
+                        at_bound = False            # a shrunk step lies inside the bounds, not on the cut
+                        break
             if rj is None:
                 info["attempts"].append(dict(h=direction * h, status=why))
                 break
@@ -2654,9 +2832,11 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
             info["attempts"].append(dict(h=direction * h, norm_dr=float(np.linalg.norm(dr)), ok=bool(ok)))
             if at_bound:
                 info["attempts"][-1]["cut_to_bound"] = True
+            if shrunk:
+                info["attempts"][-1]["shrunk"] = True
             J[:, j] = dr / (direction * h)
             kept = direction * h
-            if ok or at_bound:
+            if ok or at_bound or shrunk:
                 break
             h *= settings.step_growth
         last = info["attempts"][-1]
@@ -2716,14 +2896,14 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                                "with backward columns at the opposite step")
         if ok:
             A_c, g_c = normal_eq(Jc)
-            out["stopping_tests_central"] = stopping_tests(A_c, g_c, settings, noise["chi2"] or 0.0, rel_hist)
+            out["stopping_tests_central"] = tests(A_c, g_c, c["theta"])
         if first_state is not None:
             m = measure_noise(c, first_state, f"{lab}:noise_record")
             out["noise_at_center"] = dict(status=m["status"], chi2=m.get("chi2"), norm=m.get("norm"),
                                           chi2_first_measurement=noise["chi2"], norm_first_measurement=noise["norm"])
             if m["status"] == "ok":
                 A_f, g_f = normal_eq(Jf)
-                out["stopping_tests_with_noise_at_center"] = stopping_tests(A_f, g_f, settings, m["chi2"], rel_hist)
+                out["stopping_tests_with_noise_at_center"] = tests(A_f, g_f, c["theta"], m["chi2"])
         return out
 
     def central_columns(c, Jf, jf_info, lab, keep_forward_on_failure=False):
@@ -2772,6 +2952,16 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
     lagged_steps = settings.jacobian_steps == "lagged"
     broyden = bro is not None
     step_scale = np.array([model.spec(n, settings)["step0"] for n in names]) if broyden else None
+    active = settings.bound_handling == "active_set"
+
+    def tests(A_, g_, theta_, noise_chi2=None):
+        # the stopping tests (module docstring) at a center with parameters theta_; with a parameter pinned on a bound
+        # both verdicts are recorded ("Bound handling"); the free-set verdict decides under bound_handling="active_set"
+        nz = (noise["chi2"] or 0.0) if noise_chi2 is None else noise_chi2
+        pin = kkt_pinned(theta_, g_, lo, hi)
+        if not active and not np.any(pin):
+            return stopping_tests(A_, g_, settings, nz, rel_hist)
+        return stopping_tests(A_, g_, settings, nz, rel_hist, pinned=pin, decide="free_set" if active else "full")
 
     def normal_eq(Jm):
         Ja = np.vstack((Jm, model.prior_jac(names, settings)))
@@ -2827,7 +3017,7 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                     return finish("jacobian_failed", center, None)
             if why is None:
                 A, g = normal_eq(bro["J"])
-                stop_b = stopping_tests(A, g, settings, noise["chi2"] or 0.0, rel_hist)
+                stop_b = tests(A, g, center["theta"])
                 entry["stopping_tests_broyden"] = stop_b
                 if stop_b.get("converged"):
                     why = "the stopping tests hold on the step Jacobian"
@@ -2849,7 +3039,7 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                 need_consistent = True          # a failed lagged column: this iteration uses consistent columns
             else:
                 A, g = normal_eq(Jl)
-                stop_l = stopping_tests(A, g, settings, noise["chi2"] or 0.0, rel_hist)
+                stop_l = tests(A, g, center["theta"])
                 entry["stopping_tests_lagged"] = stop_l
                 if stop_l.get("converged"):
                     need_consistent = True      # convergence is decided on consistent columns only
@@ -2867,7 +3057,7 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
             if broyden:
                 broyden_fresh(J)
             A, g = normal_eq(J)
-            stop = stopping_tests(A, g, settings, noise["chi2"] or 0.0, rel_hist)
+            stop = tests(A, g, center["theta"])
             entry["stopping_tests"] = stop
             converged_now = bool(stop.get("converged"))
         else:
@@ -2878,13 +3068,25 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
             accepted = False
             last_delta = None
             while not accepted:
+                held = None
                 try:
-                    delta, capped = lm_step(A, g, lam, cap)
+                    if active:
+                        delta, capped, held, _ = active_set_step(A, g, lam, cap, center["theta"], lo, hi)
+                    else:
+                        delta, capped = lm_step(A, g, lam, cap)
                 except np.linalg.LinAlgError:
                     lam *= settings.lm_up
                     continue
                 tt = np.clip(center["theta"] + delta, lo, hi)
                 step = tt - center["theta"]
+                if active and not np.any(step):
+                    # bound handling: every component held on a bound -- no trial (it would re-solve the center);
+                    # lambda is raised without a solve, as when the step did not change (module docstring)
+                    entry["zero_steps"] = entry.get("zero_steps", 0) + 1
+                    lam *= settings.lm_up
+                    if lam > settings.lm_lambda_max:
+                        break
+                    continue
                 if last_delta is not None and np.allclose(step, last_delta, rtol=1e-6, atol=1e-12):
                     # the trust cap binds and the step did not change: raise lambda without a solve
                     lam *= settings.lm_up
@@ -2902,6 +3104,8 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                                    else ("broyden" if broyden else "lagged")))
                 # record only: the trial step's largest component in posterior sigma of this A (fit_brief)
                 tr["step_sigma_max"] = _step_sigma_max(step, _posterior_sigma(A))
+                if held is not None and np.any(held):
+                    tr["held_at_bound"] = [names[i] for i in np.flatnonzero(held)]
                 entry.setdefault("trials", []).append(tr)
                 if broyden and trial is not None:
                     broyden_secant(center, trial)
@@ -2951,7 +3155,7 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                     if broyden:
                         broyden_fresh(J)
                     A, g = normal_eq(J)
-                    stop = stopping_tests(A, g, settings, noise["chi2"] or 0.0, rel_hist)
+                    stop = tests(A, g, center["theta"])
                     entry["stopping_tests"] = stop
                     entry["stall_central"]["stopping_tests_central"] = stop
                     converged_now = bool(stop.get("converged"))
@@ -2971,7 +3175,7 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
             if broyden:
                 broyden_fresh(J)
             A, g = normal_eq(J)
-            stop = stopping_tests(A, g, settings, noise["chi2"] or 0.0, rel_hist)
+            stop = tests(A, g, center["theta"])
             entry["stopping_tests"] = stop
             converged_now = bool(stop.get("converged"))
             lam = settings.lm_lambda0
@@ -2980,7 +3184,15 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
             # final undamped Gauss-Newton step (the stopping test computed it): taken when it does not
             # raise chi^2 by more than the measured noise; the covariance is then evaluated at the new center
             try:
-                dgn = -np.linalg.solve(A, g)
+                pin_f = kkt_pinned(center["theta"], g, lo, hi) if active else None
+                if pin_f is None or not np.any(pin_f):
+                    dgn = -np.linalg.solve(A, g)
+                else:
+                    # bound handling: the step of the free-set test, 0 in the pinned parameters
+                    dgn = np.zeros_like(g)
+                    fr_f = ~pin_f
+                    if np.any(fr_f):
+                        dgn[fr_f] = -np.linalg.solve(A[np.ix_(fr_f, fr_f)], g[fr_f])
             except np.linalg.LinAlgError:
                 dgn = np.zeros_like(g)
             tt = np.clip(center["theta"] + dgn, lo, hi)
@@ -3008,6 +3220,9 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
         if not accepted:
             entry["note"] = (f"no trial decreased chi^2 by more than the measured noise up to lambda = "
                              f"{settings.lm_lambda_max:g}; stopping criteria NOT met")
+            if entry.get("zero_steps"):
+                entry["note"] += (f" ({entry['zero_steps']} step(s) were zero in every parameter -- everything held "
+                                  f"on a bound -- and were not tried)")
             log.append(entry)
             status = "stalled_no_significant_descent"
             break
@@ -3068,6 +3283,60 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
     out = finish(status if Jf is not None else status + "_no_final_jacobian", center, Jf, extra, jinfo=jf_info)
     out.record["center"] = center
     return out
+
+
+def _bounds_record(rec, names, theta, lo, hi, settings, center, J, model, cov, sig, chi):
+    """``record["bounds"]`` (:data:`BOUND_RECORD_RULE`) of a fit's returned center; under
+    ``bound_handling="active_set"`` with a pinned parameter also the conditional covariance, NaN sigmas of the pinned
+    parameters and the degrees of freedom without them.  Returns ``(cov, sig, chi)``."""
+    pinned = g_c = None
+    if center is not None and J is not None:
+        Ja = np.vstack((J, model.prior_jac(names, settings)))
+        g_c = Ja.T @ center["r"]
+        pinned = kkt_pinned(theta, g_c, lo, hi)
+    per = {}
+    for j, n in enumerate(names):
+        side = "lower" if theta[j] <= lo[j] else ("upper" if theta[j] >= hi[j] else None)
+        per[n] = dict(value=float(theta[j]), bounds=[float(lo[j]), float(hi[j])], at_bound=side,
+                      pinned=(None if pinned is None else bool(pinned[j])),
+                      gradient=(None if g_c is None else float(g_c[j])))
+    out = dict(rule=BOUND_RECORD_RULE, handling=settings.bound_handling, parameters=per,
+               at_bound=[n for n in names if per[n]["at_bound"]],
+               pinned=(None if pinned is None else [n for j, n in enumerate(names) if pinned[j]]))
+    if settings.bound_handling == "active_set" and pinned is not None and np.any(pinned):
+        free = ~pinned
+        cov_c = np.full((len(names), len(names)), np.nan)
+        sig_c = np.full(len(names), np.nan)
+        A = Ja.T @ Ja
+        try:
+            cf = np.linalg.inv(A[np.ix_(free, free)]) if np.any(free) else np.zeros((0, 0))
+            cov_c[np.ix_(free, free)] = cf
+            sig_c[free] = np.sqrt(np.diag(cf))
+            out["covariance"] = ("conditional on the pinned parameters held at their bounds: (A_FF)^-1; pinned rows, "
+                                 "columns and sigmas NaN (one-sided posterior, no Gaussian sigma)")
+            out["laplace_sigma_unconstrained"] = {n: (float(sig[j]) if np.isfinite(sig[j]) else None)
+                                                  for j, n in enumerate(names) if pinned[j]}
+            cov, sig = cov_c, sig_c
+        except np.linalg.LinAlgError:
+            out["covariance"] = "A_FF singular: the default covariance is kept"
+        if chi:
+            k = int(np.count_nonzero(pinned))
+            chi = dict(chi)
+            chi["n_params_pinned"] = k
+            for key in ("n_params", "n_params_outer"):
+                if key in chi:
+                    chi[key] = chi[key] - k
+            for key in ("dof", "dof_outer_only"):
+                if key in chi:
+                    chi[key] = chi[key] + k
+            if "dof" in chi:
+                chi["chi2_per_dof"] = (float(chi["data"]) / chi["dof"] if chi["dof"] > 0 else float("nan"))
+            if "dof_rule" in chi:
+                chi["dof_rule"] = chi["dof_rule"] + ("; a parameter pinned on a bound (bound_handling 'active_set') "
+                                                     "is not counted")
+            out["n_params_pinned"] = k
+    rec["bounds"] = out
+    return cov, sig, chi
 
 
 def _ip_parameter(names, groups, ms, settings):

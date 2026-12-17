@@ -1583,13 +1583,20 @@ def assemble(lag, kin, src, params, cfg, ip):
 
 def _ramp_floor_off_record(sol, state, rf, cfg):
     """The core record of an assembly under :data:`FLOOR_DURING_RAMP_RULE` (a record only): the floor not applied,
-    why, and the plain state's q against the floor (its crossings and the branch the floor would have taken on it)."""
+    why, and the plain state's q against the floor (its crossings and the branch the floor would have taken on it).
+    It never raises where the floor-disabled assembly does not: a state the floor would refuse (q below the floor at
+    the domain edge, or not finite there) is recorded as ``branch_if_applied = "refused"`` with the reason."""
     qf = float(cfg.q_floor)
     q0 = _saw.face_q(state, sol.geometry_at(0.0).phi_b)
     jmin = int(np.argmin(np.where(np.isfinite(q0), q0, np.inf)))
+    try:
+        branch, refused = _saw.floor_region(rf, q0, qf)["branch"], None
+    except _saw.QFloorRefused as exc:
+        branch, refused = "refused", str(exc)
+    extra = {} if refused is None else dict(refused_if_applied=refused)
     return dict(core_relaxation="q_floor", q_floor=qf, floor_state="corrected", floor_during_ramp="off",
                 floor_applied=False, floor_rule=FLOOR_DURING_RAMP_RULE, floor_branch=None,
-                branch_if_applied=_saw.floor_region(rf, q0, qf)["branch"], acted=False,
+                branch_if_applied=branch, **extra, acted=False,
                 q_min_before=float(q0[jmin]), rho_q_min_before=float(rf[jmin]), q_axis_before=float(q0[0]),
                 q_edge=float(q0[-1]), rho_floor_crossings=_saw.floor_crossings(rf, q0, qf), rho_floor=None,
                 rho_floor_inner=None, n_cells_flattened=0, q_min_floored_uncorrected=float(q0[jmin]),

@@ -102,6 +102,23 @@ def test_off_with_the_ramp_term_is_the_floor_disabled_to_the_bit(floor, s):
     assert "not applied" in off["sawtooth"]["mode"]
 
 
+@pytest.mark.parametrize("s", [0.3, 0.0])
+def test_off_with_the_ramp_term_never_raises_where_the_floor_disabled_assembly_does_not(s):
+    """A state the floor would refuse (q below the floor at the domain edge): "off" with the term is still the floor
+    disabled to the bit, and its record states the refusal instead of raising it."""
+    p = dict(a_corr=AMPS, s_ramp=s)
+    qf = 50.0                                                     # above the edge q of this fixture
+    none = _asm(p, core_relaxation="none", q_floor=qf)
+    assert float(np.asarray(none["q_model"]["q"], float)[-1]) < qf
+    with pytest.raises(ValueError, match="domain edge is below the floor"):
+        _asm(p, floor_state="corrected", q_floor=qf)              # "apply" refuses this state, as before
+    off = _asm(p, floor_state="corrected", floor_during_ramp="off", q_floor=qf)
+    _equal(off, none)
+    c = off["core"]
+    assert c["branch_if_applied"] == "refused" and "domain edge is below the floor" in c["refused_if_applied"]
+    assert (c["floor_applied"], c["acted"], c["floor_branch"]) == (False, False, None)
+
+
 def test_refusals():
     with pytest.raises(ValueError, match="floor_during_ramp must be one of"):
         _cfg(floor_state="corrected", floor_during_ramp="lagged")

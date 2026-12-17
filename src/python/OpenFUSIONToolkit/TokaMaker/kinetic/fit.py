@@ -1200,12 +1200,36 @@ class FitResult:
     record: Dict[str, Any]
 
 
-def _consistent(fm, kin, src, params, cfg, start, label, initial_profiles=None, start_geometry=None, start_rule=None):
+def _consistent(fm, kin, src, params, cfg, start, label, initial_profiles=None, start_geometry=None, state_fn=None,
+                start_rule=None):
     kw = {} if start_geometry is None else dict(start_geometry=start_geometry)
+    if state_fn is not None:
+        kw["state_fn"] = state_fn
     if start_rule is not None:
         kw["start_rule"] = start_rule
     return _cm.consistent_solve(fm, kin, src, params, cfg, start=start, label=label,
                                 initial_profiles=initial_profiles, **kw)
+
+
+def _scaled_state_fn(state_fn, params, base_ip=None):
+    """``state_fn`` with the supplied state scaled to the forward solve's Ip target ``|base_ip| (1 + ip_rel)``.
+    The state's own current is its ``meta["ip_A"]`` (the Ip boundary value it was advanced to; set by the caller
+    that advanced it), so a state that already carries the target is NOT rescaled; a state without that record is
+    taken to carry ``base_ip``.  A state function whose state depends on the parameters (attribute
+    ``takes_parameters``, :func:`.current_model.call_state_fn`) receives ``params``.  None when there is no
+    state function."""
+    if state_fn is None:
+        return None
+    k = 1.0 + float(_cm.full_params(params).get("ip_rel", 0.0))
+
+    def fn(lag, _params=None):
+        st = _cm.call_state_fn(state_fn, lag, params)
+        ip_s = (st.meta or {}).get("ip_A")
+        f = (abs(float(base_ip)) * k / abs(float(ip_s))) if (ip_s and base_ip is not None) else k
+        return st if f == 1.0 else _cm.scale_state(st, f, ip_A=None if ip_s is None or base_ip is None
+                                                    else abs(float(base_ip)) * k)
+    fn.takes_parameters = bool(getattr(state_fn, "takes_parameters", False))
+    return fn
 
 
 # ============================================================== the profile model
@@ -1280,10 +1304,15 @@ class ProfileModel:
 class KineticProfileModel(ProfileModel):
     """The kinetic profile model: :mod:`.current_model` iterated to consistency with the forward solve
     (:func:`.current_model.consistent_solve`) over the kinetic inputs ``kin``, the sources ``src`` and the
-    settings ``cfg``; parameters :data:`PARAMETERS` (``a_corr``: one amplitude per correction dipole)."""
+    settings ``cfg``; parameters :data:`PARAMETERS` (``a_corr``: one amplitude per correction dipole).
 
-    def __init__(self, kin, src, cfg):
+    ``state_fn`` (default None: the steady state, the single-slice model): a supplied current state for every
+    evaluation (the time-dependent path, :mod:`.current_model` module docstring), passed to the consistent solve and to
+    the lagged solve scaled to each evaluation's Ip target (:func:`_scaled_state_fn`)."""
+
+    def __init__(self, kin, src, cfg, state_fn=None):
         self.kin, self.src, self.cfg = kin, src, cfg
+        self.state_fn = state_fn
 
     def parameter_names(self, free):
         return _expand(free)
@@ -1327,12 +1356,17 @@ class KineticProfileModel(ProfileModel):
 
     def evaluate(self, fm, params, start, label, initial_profiles=None, start_geometry=None, start_rule=None):
         kw = {} if start_geometry is None else dict(start_geometry=start_geometry)
+        if self.state_fn is not None:
+            kw["state_fn"] = _scaled_state_fn(self.state_fn, params, getattr(fm, "ip_measured", None))
         if start_rule is not None:
             kw["start_rule"] = start_rule
         return _consistent(fm, self.kin, self.src, params, self.cfg, start, label, initial_profiles, **kw)
 
     def lagged_evaluate(self, fm, lag, params, label):
-        return _cm.lagged_solve(fm, lag, self.kin, self.src, params, self.cfg, label=label)
+        if self.state_fn is None:
+            return _cm.lagged_solve(fm, lag, self.kin, self.src, params, self.cfg, label=label)
+        st = _scaled_state_fn(self.state_fn, params, getattr(fm, "ip_measured", None))(lag)
+        return _cm.lagged_solve(fm, lag, self.kin, self.src, params, self.cfg, label=label, state=st)
 
     def geometry_of(self, result, snapshot):
         return _cm.final_geometry_of(result, snapshot)
@@ -1342,7 +1376,12 @@ class KineticProfileModel(ProfileModel):
         (records only, nothing reads them)."""
         cfg = self.cfg
         out = {}
-        out["correction_core_effect"] = _correction_effect_record(center, self.kin, self.src, cfg, settings)
+        if self.state_fn is not None:
+            # a time-series filter fit: the series records it per slice in the form the slice used
+            out["correction_core_effect"] = dict(computed=False, reason="time-dependent path: recorded by the series "
+                                                                        "in the slice record")
+        else:
+            out["correction_core_effect"] = _correction_effect_record(center, self.kin, self.src, cfg, settings)
         # the core treatment of the final center: core_relaxation, q_floor, whether the floor acted, the floor radius
         out["core"] = ((center["res"].assembly or {}).get("core") if center is not None and center["res"].assembly
                        else dict(core_relaxation=cfg.core_relaxation, q_floor=float(cfg.q_floor),
@@ -1747,7 +1786,7 @@ def convergence_label(stop, final_gn=None):
 
 @_rows.keep_constraints()        # the solver's constraint set kept between score calls (solver_rows; no value changes)
 def reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, initial_profiles=None, label="fit",
-                speed=None):
+                speed=None, state_fn=None, defer_box=None):
     """MAP reconstruction (module docstring).
 
     ``fm``: :class:`.forward.ForwardModel` in reconstruction mode (with the measurement set);
@@ -1761,6 +1800,19 @@ def reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, init
     one process; ``SpeedSettings.all_off()`` turns every option off; set for the duration of the fit; recorded as
     ``speed`` when given).  The options in effect are recorded as ``record["speed_in_effect"]`` in every fit record,
     also when ``speed`` is not given and when a fit ends before its first Jacobian (:func:`.speed.in_effect`).
+
+    ``state_fn`` (default None: the single-slice model): a supplied current state for every solve of the fit, the
+    time-dependent path of a time series (:mod:`.series`, the filter fit of a slice): the fit runs on
+    :class:`KineticProfileModel` with that state function (scaled to each evaluation's Ip target,
+    :func:`_scaled_state_fn`); its record leaves the correction's core effect to the series
+    (``correction_core_effect`` not computed).  ``anchor_follow_defer_final_jacobian`` takes the supplied-state form
+    there (:data:`SUPPLIED_STATE_DEFERRAL_RULE`): only a refit of the moving target whose move is not kept skips its
+    final Jacobian; the first fit and every kept refit make theirs at once, as without the option, so the returned fit
+    and every step Jacobian handed on are those of the default.  ``defer_box`` (a dict; only with ``state_fn``,
+    ``anchor_follow`` off and the option on; the time series' re-test of a carried target): a converged fit that needs
+    a fresh final Jacobian is returned without it and ``defer_box["complete"]`` receives the function that makes it
+    (call it at most once; the result is the fit the call without ``defer_box`` returns, its records included).
+    Without these every call is the call as before.
 
     A branch log (:func:`.current_model.open_branch_log`) is open while the fit runs: the q floor's branch at every
     assembly is recorded (``record["floor_branch_record"]``, :func:`.current_model.branch_flip_record`), a record
@@ -1852,8 +1904,10 @@ def reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, init
     center's pass fixed, so d(placement)/d(parameters) is omitted (``record["placement"]["covariance_note"]``).
     """
     req = getattr(kin, "placement", None)
+    dkw = {} if defer_box is None else dict(defer_box=defer_box)
     if req is None:
-        return _reconstruct_entry(fm, kin, src, cfg, settings, params0, start, initial_profiles, label, speed)
+        return _reconstruct_entry(fm, kin, src, cfg, settings, params0, start, initial_profiles, label, speed,
+                                  state_fn=state_fn, **dkw)
     # the minor-radius placement (opt-in, kinetics module docstring): the first-center fallback and the record
     placed = kin.placed_by_minor_radius()
     if placed:
@@ -1861,7 +1915,8 @@ def reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, init
         get_t = getattr(fm, "anchor_target", None)
         tgt0 = get_t() if get_t is not None else None
         tally0 = _forward_tally(fm)
-    fr = _reconstruct_entry(fm, kin, src, cfg, settings, params0, start, initial_profiles, label, speed)
+    fr = _reconstruct_entry(fm, kin, src, cfg, settings, params0, start, initial_profiles, label, speed,
+                            state_fn=state_fn, **dkw)
     if placed and fr.status == "failed_initial_consistency":
         # the fit does not start under the minor-radius placement: the whole fit is made once more with psi_N kept,
         # from the same starting state; explicit, recorded and warned about.  The forward model's cumulative
@@ -1883,9 +1938,20 @@ def reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, init
         kin = kin.psi_n_kept(stage="first_center", reason=reason, first_attempt=first)
         warnings.warn("minor-radius placement requested but psi_N is kept (first center): " + reason,
                       _kin_fallback_warning(), stacklevel=2)
-        fr = _reconstruct_entry(fm, kin, src, cfg, settings, params0, start, initial_profiles, label, speed)
+        fr = _reconstruct_entry(fm, kin, src, cfg, settings, params0, start, initial_profiles, label, speed,
+                                state_fn=state_fn, **dkw)
     if isinstance(getattr(fr, "record", None), dict):
         fr.record["placement"] = placement_fit_record(kin, fr)
+    if defer_box is not None and "complete" in defer_box:
+        inner, kin_used = defer_box["complete"], kin
+
+        def complete():
+            done = inner()
+            if isinstance(getattr(done, "record", None), dict):
+                done.record["placement"] = placement_fit_record(kin_used, done)
+            return done
+
+        defer_box["complete"] = complete
     return fr
 
 
@@ -1979,32 +2045,102 @@ def placement_fit_record(kin, fr):
     return out
 
 
-def _reconstruct_entry(fm, kin, src, cfg, settings, params0, start, initial_profiles, label, speed):
-    """The body of :func:`reconstruct` for one set of kinetic inputs."""
+#: What a fit with a supplied state (``state_fn``: a filter fit of a time series) refuses, and why.
+SUPPLIED_STATE_REFUSALS = dict(
+    ramp_rule="the ramp-up term (ramp_rule='held'): a later slice of a time series never applies it, the series "
+              "evolves the current itself",
+    core_start="the staged start of the core term (core_start other than 'cold'): series mode does not carry it yet")
+#: ``FitSettings.anchor_follow_defer_final_jacobian`` in a fit with a supplied state (a filter fit of a time series;
+#: ``record["anchor_follow"]["final_jacobian_deferred"]``).
+SUPPLIED_STATE_DEFERRAL_RULE = (
+    "supplied-state form: the first fit and every refit whose move is kept make their final Jacobian at once, as "
+    "without the option (a kept fit's fresh final Jacobian is the next refit's starting step Jacobian); a refit whose "
+    "move is not kept by the keep rule on its center (chi^2, measured noise, solved boundary; never the covariance) "
+    "skips it, so its record holds no covariance and its solve count leaves it out; the returned fit and everything "
+    "that follows are those of the fit without the option, except that a not-kept refit whose final Jacobian would "
+    "have failed is recorded with its converged status (the move is not kept either way)")
+#: The ramp block of a fit with a supplied state under the default "auto" rule: the rule is not applied.
+SUPPLIED_STATE_RAMP_NOTE = "not applied (the series evolves the current)"
+
+
+def _check_supplied_state_settings(st, params0=None, cfg=None):
+    """Refuse (ValueError) the fit settings a supplied state does not take (:data:`SUPPLIED_STATE_REFUSALS`),
+    starting parameters ``params0`` that carry ``s_ramp`` (the supplied state does not take it), and what a supplied
+    state does not carry yet (:func:`.current_model.supplied_state_refusal`): the parameters a_eta and a_core in
+    ``params0`` or in the free set, and the current-model settings of ``cfg`` other than their defaults."""
+    bad = []
+    if params0 is not None and "s_ramp" in params0:
+        bad.append("starting parameters that carry s_ramp (params0)")
+    if st.ramp_rule == "held":
+        bad.append(SUPPLIED_STATE_REFUSALS["ramp_rule"])
+    if st.core_start != "cold":
+        bad.append(SUPPLIED_STATE_REFUSALS["core_start"] + f" (core_start={st.core_start!r})")
+    p_bad = _cm.supplied_state_parameters_refused(params0 or ())
+    if p_bad:
+        bad.append("starting parameters " + ", ".join(p_bad) + " (params0): series mode does not carry them yet")
+    f_bad = _cm.supplied_state_parameters_refused(st.free)
+    if f_bad:
+        bad.append("free parameters " + ", ".join(f_bad) + ": series mode does not carry them yet")
+    if cfg is not None:
+        c_bad = _cm.supplied_state_settings_refused(cfg)
+        if c_bad:
+            bad.append("current-model settings " + ", ".join(c_bad) + ": series mode does not carry them yet")
+    if bad:
+        raise ValueError("a fit with a supplied state (time series) refuses " + "; ".join(bad))
+
+
+def _reconstruct_entry(fm, kin, src, cfg, settings, params0, start, initial_profiles, label, speed, state_fn=None,
+                       defer_box=None):
+    """The body of :func:`reconstruct` for one set of kinetic inputs (``defer_box``: :func:`reconstruct`)."""
     st = settings or FitSettings()
+    ramp_not_applied = False
+    if state_fn is not None:
+        _check_supplied_state_settings(st, params0, cfg)
+        if st.ramp_rule == "auto":
+            # a supplied state (a later slice of a time series) never applies the ramp-up rule: the fit is the "off"
+            # fit (its settings record states "off") and its ramp block says so
+            st = replace(st, ramp_rule="off")
+            settings = st
+            ramp_not_applied = True
+    if defer_box is not None and not (state_fn is not None and not st.anchor_follow
+                                      and st.anchor_follow_defer_final_jacobian):
+        raise ValueError("defer_box: only for a fit with a supplied state (state_fn), anchor_follow off and "
+                         "anchor_follow_defer_final_jacobian on")
+    sf_kw = {} if state_fn is None else dict(state_fn=state_fn)
     drop = _apply_anchor_drop(fm, st)
 
     def chain(given, s, p0, s0, prof, lab, carry=None):
         if not s.anchor_follow:
             return _reconstruct_checked(fm, kin, src, cfg, settings=given, params0=p0, start=s0, initial_profiles=prof,
-                                        label=lab, speed=speed)
+                                        label=lab, speed=speed, defer_box=defer_box, **sf_kw)
         base = replace(s, anchor_follow=False, anchor_follow_defer_final_jacobian=False)
         # the moves of the anchor target and everything else between the fits run under the fit's own speed options
         # (the default SpeedSettings() when none is given), as the fits do: the same values bit for bit, the indexed
         # point location instead of the plain scan in the boundary crossings
         with _speed.speed_scope(_speed.effective(speed)):
-            return _follow_anchor(fm, kin, src, cfg, base, s, p0, s0, prof, lab, speed, carry=carry)
+            return _follow_anchor(fm, kin, src, cfg, base, s, p0, s0, prof, lab, speed, carry=carry, **sf_kw)
     if st.core_start == "staged":
         fr = _staged_core_start(fm, chain, st, params0, start, initial_profiles, label)
     elif st.core_start == "staged_on_failure":
         fr = _staged_on_failure(fm, chain, settings, st, params0, start, initial_profiles, label)
     else:
         fr = chain(settings, st, params0, start, initial_profiles, label)
-    if drop is not None and isinstance(getattr(fr, "record", None), dict):
-        fr.record["anchor_xpoint_drop"] = drop
-    if isinstance(getattr(fr, "record", None), dict):
-        fr.record["flags"] = fit_flags(fr.record, st)
-    return fr
+
+    def post(r):
+        if drop is not None and isinstance(getattr(r, "record", None), dict):
+            r.record["anchor_xpoint_drop"] = drop
+        if isinstance(getattr(r, "record", None), dict):
+            r.record["flags"] = fit_flags(r.record, st)
+            if ramp_not_applied:
+                r.record["ramp"] = dict(rule="auto", choice="off", reason=SUPPLIED_STATE_RAMP_NOTE)
+        return r
+
+    if defer_box is not None and "complete" in defer_box:
+        # the fit was returned without its final Jacobian (reconstruct's defer_box): its completion gets the records
+        # this function gives a finished fit
+        inner = defer_box["complete"]
+        defer_box["complete"] = lambda: post(inner())
+    return post(fr)
 
 
 def _staged_on_failure(fm, chain, given, st, params0, start, initial_profiles, label):
@@ -2385,19 +2521,30 @@ def _move_diagnostics(target_before, target_after, move, n_solves, wall_s):
                 units="m; points rounded to 0.01 mm; refit solves and wall time without a deferred final Jacobian")
 
 
-def _follow_anchor(fm, kin, src, cfg, base, st, params0, start, initial_profiles, label, speed, carry=None):
+def _follow_anchor(fm, kin, src, cfg, base, st, params0, start, initial_profiles, label, speed, carry=None,
+                   state_fn=None):
     """The moving anchor target of :func:`reconstruct` (``FitSettings.anchor_follow``; with
-    ``anchor_follow_defer_final_jacobian``, the final Jacobian of the returned fit only).  ``carry`` (the second stage
-    of ``core_start="staged"``, :data:`CORE_START_RULE`): the moves kept before, the significance rule's ``t_iso``,
-    remaining tension ``r`` and charged dof, continued here."""
+    ``anchor_follow_defer_final_jacobian``, the final Jacobian of the returned fit only; with a supplied state
+    ``state_fn``, in the form of :data:`SUPPLIED_STATE_DEFERRAL_RULE`).  ``carry`` (the second stage of
+    ``core_start="staged"``, :data:`CORE_START_RULE`): the moves kept before, the significance rule's ``t_iso``,
+    remaining tension ``r`` and charged dof, continued here; never with a supplied state."""
+    if carry is not None and state_fn is not None:
+        raise ValueError("_follow_anchor: carry (the second stage of core_start 'staged') and state_fn (a supplied "
+                         "state, time series) cannot be combined: series mode does not carry the staged start yet")
     t0, n0 = time.perf_counter(), fm.n_solves
-    defer = bool(st.anchor_follow_defer_final_jacobian)
+    # the supplied-state form (SUPPLIED_STATE_DEFERRAL_RULE): only a refit whose move is not kept skips its final
+    # Jacobian; otherwise the deferral of the returned fit's final Jacobian (_complete_deferred)
+    sdefer = bool(st.anchor_follow_defer_final_jacobian) and state_fn is not None
+    defer = bool(st.anchor_follow_defer_final_jacobian) and state_fn is None
+    skipped = []
     box = {}
     dbox = {} if defer else None
     target0 = fm.anchor_target() if defer else None
     # jacobian_steps="broyden": each refit starts with the step Jacobian of the kept fit before it
     jbox = {} if base.jacobian_steps == "broyden" else None
     jkw = {} if jbox is None else dict(jacobian_box=jbox)
+    if state_fn is not None:
+        jkw["state_fn"] = state_fn
     fr = _reconstruct_checked(fm, kin, src, cfg, settings=base, params0=params0, start=start,
                               initial_profiles=initial_profiles, label=label, speed=speed, start_box_out=box,
                               defer_box=dbox, record_settings=st, **jkw)
@@ -2474,13 +2621,27 @@ def _follow_anchor(fm, kin, src, cfg, base, st, params0, start, initial_profiles
         target_after = fm.anchor_target()
         n_r, t_r = fm.n_solves, time.perf_counter()
         nbox = {}
-        ndbox = {} if defer else None
+        ndbox = {} if defer else (dict(with_boundary=True) if sdefer else None)
         ntarget = fm.anchor_target() if defer else None
         njbox = None if jbox is None else {"in": jbox.get("out")}
         jkw = {} if njbox is None else dict(jacobian_box=njbox)
+        if state_fn is not None:
+            jkw["state_fn"] = state_fn
         new = _reconstruct_checked(fm, kin, src, cfg, settings=base, params0=dict(fr.params), start=keep_state,
                                    label=f"{label}:anchor{k}", speed=speed, start_box_out=nbox, defer_box=ndbox,
                                    record_settings=st, **jkw)
+        if sdefer and "complete" in ndbox:
+            # the supplied-state form: the keep rule on the refit's center (it reads chi^2, the measured noise and the
+            # solved boundary, never the covariance); a move kept on it gets its final Jacobian now, before anything
+            # reads the refit, so everything after is as without the option; one not kept never gets it
+            if sig:
+                pre_kept = _significance_keep(fm, fr, new, move, sigrec, st, data_chi2(fr), data_chi2(new))[0]
+            else:
+                pre_kept = bool(new.status in CONVERGED_STATUSES and data_chi2(new) < data_chi2(fr))
+            if pre_kept:
+                new = ndbox.pop("complete")()
+            else:
+                skipped.append(k)
         diags.append(dict(step=k, **_move_diagnostics(keep_target, target_after, move, fm.n_solves - n_r,
                                                       time.perf_counter() - t_r), fit_summary=_fit_summary(fm, new)))
         briefs.append(_fit_brief_of(new))
@@ -2520,6 +2681,9 @@ def _follow_anchor(fm, kin, src, cfg, base, st, params0, start, initial_profiles
         fr, box, stop, drec = _complete_deferred(fm, chain, steps, stop,
                                                  after=st.anchor_follow_after if first["moves_may_start"] else ())
         rec["final_jacobian_deferred"] = drec
+    if sdefer:
+        rec["final_jacobian_deferred"] = dict(on=True, form="supplied state", rule=SUPPLIED_STATE_DEFERRAL_RULE,
+                                              not_computed_at_steps=skipped)
     rec.update(stop=stop, n_moves_kept=sum(1 for x in steps[1:] if x["kept"]), n_solves_total=fm.n_solves - n0,
                wall_s_total=round(time.perf_counter() - t0, 2))
     kept_at = {x["step"]: bool(x["kept"]) for x in steps}
@@ -2711,7 +2875,7 @@ def _complete_deferred(fm, chain, steps, stop, after=()):
 
 def _reconstruct_checked(fm, kin, src, cfg, settings=None, params0=None, start=None, initial_profiles=None,
                          label="fit", speed=None, start_box_out=None, defer_box=None, record_settings=None,
-                         jacobian_box=None):
+                         jacobian_box=None, state_fn=None):
     """One fit of :func:`reconstruct` with its branch log (``start_box_out`` receives the starting parameters; ``defer_box``: :func:`_follow_anchor` with ``anchor_follow_defer_final_jacobian``, receives
     ``complete`` when the fit was returned without its final Jacobian; ``jacobian_box``: with
     ``jacobian_steps="broyden"``, ``"in"`` the step Jacobian to start from, receives ``"out"``)."""
@@ -2725,6 +2889,9 @@ def _reconstruct_checked(fm, kin, src, cfg, settings=None, params0=None, start=N
         dkw = {} if defer_box is None else dict(defer_box=defer_box)      # without it, the call as before
         if jacobian_box is not None:
             dkw["jacobian_box"] = jacobian_box
+        if state_fn is not None:
+            # a time-series filter fit: the kinetic model with the supplied state (KineticProfileModel)
+            dkw["profile_model"] = KineticProfileModel(kin, src, cfg, state_fn=state_fn)
         with _speed.speed_scope(eff):                 # each in-process option set as in eff, also when off
             out = _reconstruct(fm, kin, src, cfg, settings=settings, params0=params0, start=start,
                                initial_profiles=initial_profiles, label=label, speed=speed,
@@ -3742,7 +3909,12 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                                      # the ramp rule's choice and how s_meas was formed, read by the moving
                                      # target ("auto": decided once; both: the returned fit's ramp block)
                                      **({"ramp": rec["ramp"]} if settings.ramp_rule != "off"
-                                        and "ramp" in rec else {})))
+                                        and "ramp" in rec else {}),
+                                     # a fit with a supplied state (:func:`_follow_anchor`): the solved boundary's
+                                     # displacement at the center, read by the keep rule's record as the full record's
+                                     # ``boundary`` is (no solve)
+                                     **({"boundary": fm.boundary_distance()} if defer_box.get("with_boundary")
+                                        else {})))
     else:
         Jf, jf_info = jacobian(center, f"{label}:final")
         if broyden and Jf is not None:

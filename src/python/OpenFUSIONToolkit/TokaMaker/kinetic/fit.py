@@ -87,7 +87,9 @@ above :data:`RAMP_AUTO_MIN_RATE` the fit is the "held" fit, otherwise (falling, 
 rate) the "off" fit, bit for bit.  "off": no term.  The record carries ``ramp`` (the rule, s_meas, the inductive
 current, the measure and its window, the lagged rate :data:`RAMP_LAGGED_RULE` as a record only, and the term at the
 first and the returned center; under "auto" also the threshold, the choice and its reason); with "off" nothing of it is
-present.
+present.  With the current model's q floor decided on the state with every source (floor_state "corrected"), the
+floor is never evaluated on a first center without the term when the term can be on (:data:`FLOOR_AFTER_RAMP_RULE`):
+that center is solved with the floor not evaluated, only to give the inductive current.
 
 The plasma current is fitted, not pinned (``FitSettings.ip_target = "fitted"``, default): whenever the
 Ip measurement row is one of the fit groups, ``ip_rel`` joins the parameters (also when it is not named
@@ -340,6 +342,15 @@ PRESSURE_FACTOR_SIGMA = 0.10
 RAMP_RULES = ("auto", "off", "held")
 #: The rate above which the "auto" rule switches the term on [1/s] (a chosen threshold: 0.3/s).
 RAMP_AUTO_MIN_RATE = 0.3
+#: The first center of a fit whose q floor is decided on the state with every source (the current model's
+#: floor_state "corrected") when the ramp-up term can be on (recorded as ``record["ramp"]["first_center_floor"]``).
+FLOOR_AFTER_RAMP_RULE = (
+    "with the q floor decided on the state with every source, the floor is evaluated only on states that carry the "
+    "ramp-up term whenever the term can be on (ramp_rule 'held', or 'auto' when its choice needs the first center's "
+    "inductive current: a measured rate is available and positive, no rate held from starting parameters): the first "
+    "center is then solved with the floor not evaluated; it gives the inductive current (s_meas, the auto choice); with "
+    "the term on, the first center is solved again with the term and the floor, from that state; with the term off, "
+    "the first center is solved with the floor from the fit's own starting state, as without this rule")
 #: How the measured ramp rate is formed (recorded with the rule).
 RAMP_MEASURE_RULE = (
     "s_meas = (d|Ip|/dt) / I_ind: d|Ip|/dt the measured plasma current's rate of change at the slice (ramp_measure, "
@@ -665,6 +676,19 @@ def _ramp_unavailable(measure):
     if isinstance(measure, dict) and "dip_dt_A_per_s" not in measure and isinstance(measure.get("unavailable"), str):
         return measure["unavailable"]
     return None
+
+
+def _ramp_rate_positive(measure):
+    """Whether ``measure`` gives a usable measured d|Ip|/dt above 0 -- the case in which the "auto" rule's choice
+    depends on the first center's inductive current (:func:`ramp_auto_choice`; any other measure gives "off" without
+    it).  Used by :data:`FLOOR_AFTER_RAMP_RULE` only."""
+    if measure is None or _ramp_unavailable(measure) is not None:
+        return False
+    try:
+        dip = _ramp_dipdt(measure)
+    except (KeyError, TypeError, ValueError):
+        return False
+    return bool(np.isfinite(dip) and dip > 0.0)
 
 
 def ramp_auto_choice(measure, assembly):
@@ -1123,6 +1147,17 @@ class ProfileModel:
     def records(self, center, settings, branch_jacobians):
         raise NotImplementedError
 
+    def floor_waits_for_ramp(self):
+        """Whether this model's q floor is decided on the state with every source (the current model's floor_state
+        "corrected"), so that the first center must not evaluate it before the ramp-up term is known
+        (:data:`FLOOR_AFTER_RAMP_RULE`).  False by default."""
+        return False
+
+    def without_floor(self):
+        """The same model with its q floor not evaluated (:data:`FLOOR_AFTER_RAMP_RULE`); only for a model whose
+        :meth:`floor_waits_for_ramp` is True."""
+        raise NotImplementedError
+
 
 class KineticProfileModel(ProfileModel):
     """The kinetic profile model: :mod:`.current_model` iterated to consistency with the forward solve
@@ -1178,6 +1213,19 @@ class KineticProfileModel(ProfileModel):
 
     def lagged_evaluate(self, fm, lag, params, label):
         return _cm.lagged_solve(fm, lag, self.kin, self.src, params, self.cfg, label=label)
+
+    def floor_waits_for_ramp(self):
+        c = self.cfg
+        return c.core_relaxation == "q_floor" and getattr(c, "floor_state", "model") == "corrected"
+
+    def without_floor(self):
+        """The model with core_relaxation "none": on the corrected-state floor's path that is the same assembly with
+        the floor not evaluated (the plain steady state with every source; current_model.assemble)."""
+        if not self.floor_waits_for_ramp():
+            raise ValueError("without_floor is defined for the floor on the corrected state only")
+        cfg = replace(self.cfg, core_relaxation="none", floor_state="model", floor_fraction=1.0,
+                      floor_fraction_mixing="complete", floor_mixing="none", floor_edge="sharp")
+        return KineticProfileModel(self.kin, self.src, cfg)
 
     def geometry_of(self, result, snapshot):
         return _cm.final_geometry_of(result, snapshot)
@@ -2756,9 +2804,10 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                          free=names, theta=(center["theta"] if center is not None else th).copy(), sigma=sig,
                          covariance=cov, chi2=chi, record=rec)
 
-    def evaluate(theta, start_state, lab, init_prof=None, ref_index=None, start_geometry=None):
+    def evaluate(theta, start_state, lab, init_prof=None, ref_index=None, start_geometry=None, mdl=None):
         p = model.to_params(theta, names, base)
-        res = model.evaluate(fm, p, start_state, lab, init_prof, start_geometry=start_geometry)
+        res = (model if mdl is None else mdl).evaluate(fm, p, start_state, lab, init_prof,
+                                                        start_geometry=start_geometry)
         if not res.converged:
             return None, res
         r, idx, tab = residual_vector(fm, ms, groups, settings, coil_roles)
@@ -2816,13 +2865,29 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
         start = None
     if start is not None:
         fm.restore(start)
-    center, res0 = evaluate(th, None, f"{label}:center0", initial_profiles)
-    rec["center0"] = dict(status=res0.status, passes=res0.passes, wall_s=res0.wall_s,
-                          passes_record=res0.record.get("passes"), reason=res0.record.get("reason"),
-                          q_check=res0.record.get("q_check"))
+    # FLOOR_AFTER_RAMP_RULE: the first center with the floor not evaluated where the ramp-up term can be on
+    free_first = (model.floor_waits_for_ramp() and base.get("ramp_s_meas") is None
+                  and (settings.ramp_rule == "held"
+                       or (settings.ramp_rule == "auto" and _ramp_rate_positive(settings.ramp_measure))))
+    free_rec = None
+    if free_first:
+        snap0, pc0 = fm.snapshot(), fm.probe_correction.copy()
+        center, res0 = evaluate(th, None, f"{label}:center0_floor_free", initial_profiles, mdl=model.without_floor())
+        free_rec = dict(rule=FLOOR_AFTER_RAMP_RULE, status=res0.status, passes=res0.passes, wall_s=res0.wall_s,
+                        reason=res0.record.get("reason"))
+        rec["center0"] = dict(status=res0.status, passes=res0.passes, wall_s=res0.wall_s,
+                              passes_record=res0.record.get("passes"), reason=res0.record.get("reason"),
+                              q_check=res0.record.get("q_check"), floor="not evaluated (FLOOR_AFTER_RAMP_RULE)")
+    else:
+        center, res0 = evaluate(th, None, f"{label}:center0", initial_profiles)
+        rec["center0"] = dict(status=res0.status, passes=res0.passes, wall_s=res0.wall_s,
+                              passes_record=res0.record.get("passes"), reason=res0.record.get("reason"),
+                              q_check=res0.record.get("q_check"))
     if "merge_hold" in res0.record:
         rec["center0"]["merge_hold"] = res0.record["merge_hold"]
     if center is None:
+        if free_rec is not None:
+            rec["ramp"] = dict(first_center_floor=free_rec)
         return finish("failed_initial_consistency", None)
     ref_index = center["index"]
     ramp_on = settings.ramp_rule == "held"
@@ -2845,11 +2910,29 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
         ramp_on = auto["choice"] == "held"
         if not ramp_on:
             rec["ramp"] = auto
+    if free_first and not ramp_on:
+        # FLOOR_AFTER_RAMP_RULE, the term off: the first center with the floor, from the fit's own starting state
+        fm.restore(snap0)
+        fm.probe_correction = pc0.copy()
+        center, res0 = evaluate(th, None, f"{label}:center0", initial_profiles)
+        free_rec["then"] = "term off: the first center solved with the floor from the starting state"
+        rec["center0"] = dict(status=res0.status, passes=res0.passes, wall_s=res0.wall_s,
+                              passes_record=res0.record.get("passes"), reason=res0.record.get("reason"),
+                              q_check=res0.record.get("q_check"), floor_free_first=free_rec)
+        if "merge_hold" in res0.record:
+            rec["center0"]["merge_hold"] = res0.record["merge_hold"]
+        rec["ramp"]["first_center_floor"] = free_rec
+        if center is None:
+            return finish("failed_initial_consistency", None)
+        ref_index = center["index"]
     if ramp_on:
         # the ramp-up term (RAMP_MEASURE_RULE): s_meas from the measured d|Ip|/dt and the first center's inductive
         # current, held for the whole reconstruction; a fit started from an earlier fit's parameters (a move) keeps
         # that fit's s_meas
         rrec = dict(rule=settings.ramp_rule, measure_rule=RAMP_MEASURE_RULE, term_rule=_cm.RAMP_TERM_RULE)
+        if free_rec is not None:
+            free_rec["then"] = "term on: the first center solved again with the term and the floor, from that state"
+            rrec["first_center_floor"] = free_rec
         if auto is not None:
             rrec.update({k: auto[k] for k in ("choice", "reason", "threshold", "auto_rule")})
         if base.get("ramp_s_meas") is None:

@@ -260,6 +260,10 @@ CRASH_TIMES_REFUSAL = ("measured sawtooth crash times (sawtooth='crash_times', c
                        "in this module yet: the crash operator, the crash schedule and the measured-crash start of the "
                        "first slice are the next stage of the time-series port (sawtooth crash machinery); use "
                        "sawtooth='q_floor' (default) or 'off'")
+#: Why the single-slice options of the core model (core conductivity correction a_eta, core term a_core, the floor
+#: options of the corrected state, the staged start) are refused in a series in this build: the carried state, the
+#: intervals and the filter fits do not carry them, so a series would use them at the first slice only.
+SERIES_NOT_CARRIED = "series mode does not carry it yet"
 #: What a series does when its first-slice fit (:data:`FIT_START_MODES`) did not end ``"converged"``.
 INITIAL_FIT_POLICIES = ("refuse", "proceed_labeled")
 #: The plasma-current convention of a series (module docstring, "Plasma current in a series"; recorded).
@@ -363,6 +367,13 @@ def check_series_settings(s):
         if not tuple(float(t) for t in s.filter_times):
             raise ValueError("filter_times is empty (give None to fit at every slice)")
     initial_fit = _fit.FitSettings() if s.initial_fit is None else s.initial_fit
+    for name, fs in (("initial_fit", initial_fit), ("filter_fit", s.filter_fit)):
+        if fs.core_start != "cold":
+            raise NotImplementedError(f"{name}.core_start={fs.core_start!r} is refused (the staged start of the core "
+                                      f"term): " + SERIES_NOT_CARRIED)
+        bad = _cm.supplied_state_parameters_refused(fs.free)
+        if bad:
+            raise NotImplementedError(f"{name}.free names " + ", ".join(bad) + ", refused: " + SERIES_NOT_CARRIED)
     if initial_fit.ramp_rule == "held":
         raise NotImplementedError("initial_fit.ramp_rule='held': " + RAMP_FIRST_SLICE_REFUSAL)
     if s.filter_fit.ramp_rule == "held":
@@ -983,6 +994,18 @@ def _slice_record(fm, res, sl, label, extra=None):
 
 
 @_rows.keep_constraints()        # the solver's constraint set kept between score calls (solver_rows; no value changes)
+def check_series_model_settings(cfg):
+    """Refuse (NotImplementedError; changes nothing) the current-model settings a series does not carry yet: any of
+    :data:`.current_model.SUPPLIED_STATE_MODEL_DEFAULTS` (floor_state, floor_fraction, floor_fraction_mixing,
+    floor_mixing, floor_edge, floor_during_ramp, core_radius) other than its default (:data:`SERIES_NOT_CARRIED`).
+    Called when a series starts (:func:`run_series`), before any solve and before the first slice's core setting is
+    derived from ``cfg``."""
+    bad = _cm.supplied_state_settings_refused(cfg)
+    if bad:
+        raise NotImplementedError("the current-model settings " + ", ".join(bad) + " are refused in a series: "
+                                  + SERIES_NOT_CARRIED)
+
+
 def run_series(fm, slices: List[SliceData], cfg, settings=None, start_psi=None, initial_profiles=None,
                callback=None, speed=None, slice_hook=None):
     """Evolve the current through ``slices`` (module docstring).
@@ -1043,6 +1066,7 @@ def _run_series(fm, slices, cfg, settings=None, start_psi=None, initial_profiles
     """:func:`run_series` inside its speed scope."""
     s = settings or SeriesSettings()
     check_series_settings(s)          # again at the start: a settings object changed after it was built
+    check_series_model_settings(cfg)  # the single-slice core options a series does not carry yet
     t_all = time.perf_counter()
     n_solves0 = fm.n_solves
     its0 = len(getattr(fm, "iteration_log", None) or [])

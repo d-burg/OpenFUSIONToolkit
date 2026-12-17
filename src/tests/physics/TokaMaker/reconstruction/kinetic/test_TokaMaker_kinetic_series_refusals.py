@@ -1,0 +1,208 @@
+"""Unit tests: what series mode refuses because it does not carry it yet.
+
+The single-slice options of the core model -- the core conductivity correction ``a_eta``, the core term ``a_core``,
+the corrected-state floor and its options (``floor_state``, ``floor_fraction``, ``floor_fraction_mixing``,
+``floor_mixing``, ``floor_edge``, ``floor_during_ramp``, ``core_radius``) and the staged start of the core term
+(``core_start``) -- are not carried by a series' carried state, its intervals or its filter fits.  A series refuses
+each of them loudly, before any solve, and every lower-level path that combines one of them with a supplied state (the
+time-dependent path) refuses the combination instead of applying it in part.  No test here runs a solve.
+"""
+import dataclasses
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+import test_TokaMaker_kinetic_series_driver as SD
+from OpenFUSIONToolkit.TokaMaker.kinetic import current_model as CM
+from OpenFUSIONToolkit.TokaMaker.kinetic import fit as FIT
+from OpenFUSIONToolkit.TokaMaker.kinetic import sawtooth as SAW
+from OpenFUSIONToolkit.TokaMaker.kinetic import series as SE
+from OpenFUSIONToolkit.TokaMaker.kinetic.diffusion import CurrentState
+
+NOT_CARRIED = "series mode does not carry"
+
+#: One valid non-default value of every current-model setting a series does not carry (each a valid settings object).
+MODEL_OPTIONS = [dict(floor_state="corrected"),
+                 dict(floor_fraction=0.8),
+                 dict(floor_fraction=0.8, floor_fraction_mixing="tapered"),
+                 dict(floor_mixing="complete"),
+                 dict(floor_mixing="tapered"),
+                 dict(floor_edge="smooth"),
+                 dict(floor_state="corrected", floor_during_ramp="off"),
+                 dict(core_radius="floor")]
+MODEL_IDS = ["floor_state", "floor_fraction", "floor_fraction_mixing", "floor_mixing_complete", "floor_mixing_tapered",
+             "floor_edge", "floor_during_ramp", "core_radius"]
+
+
+def _fit_with(name, **kw):
+    """Fit settings with ``name`` free (a_core free needs bound_handling 'active_set' under its default bounds)."""
+    if name == "a_core":
+        kw.setdefault("bound_handling", "active_set")
+    return FIT.FitSettings(free=("a_corr", "s_press", name), **kw)
+
+
+def _no_solve(*a, **k):
+    raise AssertionError("a refused series must not reach any solve")
+
+
+def _series_inputs(monkeypatch):
+    """A stand-in forward model and two slices; every solve or fit entry point fails the test if reached."""
+    monkeypatch.setattr(SE._cm, "consistent_solve", _no_solve)
+    monkeypatch.setattr(SE._fit, "reconstruct", _no_solve)
+    lag = SD._lag()
+    fm = SD.FakeFM({"pred": lag})
+    return fm, SD._slices([0.0, 0.02], [SD.IP0, SD.IP0])
+
+
+def test_the_table_of_refused_settings_holds_the_settings_defaults():
+    """The table of refused model settings names existing settings with their defaults, so a default series is never
+    refused by it."""
+    cfg = SD._cfg()
+    for name, default in CM.SUPPLIED_STATE_MODEL_DEFAULTS:
+        assert getattr(cfg, name) == default
+    assert CM.supplied_state_settings_refused(cfg) == []
+    assert CM.supplied_state_refusal(CM.full_params({}), cfg) is None
+
+
+# ============================================================== series driver
+@pytest.mark.parametrize("which", ["initial_fit", "filter_fit"])
+@pytest.mark.parametrize("core_start", ["staged", "staged_on_failure"])
+def test_series_refuses_a_staged_core_start(which, core_start):
+    fs = _fit_with("a_eta", core_start=core_start)
+    with pytest.raises(NotImplementedError, match=f"{which}.core_start='{core_start}' is refused.*{NOT_CARRIED}"):
+        SE.SeriesSettings(**{which: fs})
+
+
+@pytest.mark.parametrize("which", ["initial_fit", "filter_fit"])
+@pytest.mark.parametrize("name", ["a_eta", "a_core"])
+def test_series_refuses_a_eta_and_a_core_in_a_free_set(which, name):
+    fs = _fit_with(name)
+    with pytest.raises(NotImplementedError, match=f"{which}.free names {name} .*refused: {NOT_CARRIED}"):
+        SE.SeriesSettings(**{which: fs})
+
+
+@pytest.mark.parametrize("which", ["initial_fit", "filter_fit"])
+def test_series_refuses_fit_settings_changed_after_the_settings_were_built(monkeypatch, which):
+    """run_series checks the settings again at its start: a free set changed on the object after it was built is
+    refused before any solve."""
+    fm, slices = _series_inputs(monkeypatch)
+    s = SE.SeriesSettings()
+    object.__setattr__(s, which, dataclasses.replace(getattr(s, which), free=("a_corr", "s_press", "a_eta")))
+    with pytest.raises(NotImplementedError, match=f"{which}.free names a_eta"):
+        SE.run_series(fm, slices, SD._cfg(), settings=s)
+    assert fm.n_solves == 0
+
+
+@pytest.mark.parametrize("sawtooth", ["q_floor", "off"])
+@pytest.mark.parametrize("opts", MODEL_OPTIONS, ids=MODEL_IDS)
+def test_series_refuses_the_single_slice_model_options_before_any_solve(monkeypatch, opts, sawtooth):
+    """Any of the corrected-state floor's options (and core_radius 'floor') refuses the series before any solve, with
+    the series' own message: under sawtooth 'off' too, where the first slice's core setting would otherwise fail on
+    the model settings' own consistency check with an unrelated message."""
+    fm, slices = _series_inputs(monkeypatch)
+    cfg = SD._cfg(**opts)
+    with pytest.raises(NotImplementedError, match=f"are refused in a series: {NOT_CARRIED}"):
+        SE.run_series(fm, slices, cfg, settings=SE.SeriesSettings(sawtooth=sawtooth))
+    assert fm.n_solves == 0
+    with pytest.raises(NotImplementedError, match=next(iter(opts))):
+        SE.check_series_model_settings(cfg)
+
+
+def test_series_default_model_settings_pass_the_check():
+    SE.check_series_model_settings(SD._cfg())
+
+
+# ============================================================== fit with a supplied state (a filter fit)
+def test_fit_with_a_supplied_state_refuses_what_a_series_does_not_carry():
+    """The filter fit's settings check (a fit with a supplied state) refuses a staged core start, a_eta / a_core in
+    the starting parameters or the free set, and the single-slice model options; each item says series mode does not
+    carry it yet."""
+    chk = FIT._check_supplied_state_settings
+    chk(FIT.FitSettings(), {}, SD._cfg())          # the defaults pass
+    for cs in ("staged", "staged_on_failure"):
+        with pytest.raises(ValueError, match=f"core_start='{cs}'.*{NOT_CARRIED}"):
+            chk(_fit_with("a_eta", core_start=cs), {}, SD._cfg())
+    for name in ("a_eta", "a_core"):
+        with pytest.raises(ValueError, match=f"starting parameters {name} .*{NOT_CARRIED}"):
+            chk(FIT.FitSettings(), {name: 0.0}, SD._cfg())
+        with pytest.raises(ValueError, match=f"free parameters {name} .*{NOT_CARRIED}"):
+            chk(_fit_with(name), {}, SD._cfg())
+    for opts in MODEL_OPTIONS:
+        with pytest.raises(ValueError, match=f"current-model settings {next(iter(opts))}=.*{NOT_CARRIED}"):
+            chk(FIT.FitSettings(), {}, SD._cfg(**opts))
+
+
+def test_reconstruct_with_a_supplied_state_refuses_a_staged_core_start_before_any_solve():
+    """Through the fit's entry: a staged core start together with a supplied state is refused before the forward model
+    is used (the stand-in raises on any use)."""
+    class Untouchable:
+        def __getattr__(self, name):
+            raise AssertionError(f"the forward model was used ({name}) before the refusal")
+
+    st = FIT.FitSettings(free=("a_corr", "s_press", "a_eta"), core_start="staged_on_failure", anchor_follow=False)
+    with pytest.raises(ValueError, match="core_start='staged_on_failure'"):
+        FIT._reconstruct_entry(Untouchable(), None, None, SD._cfg(), st, {}, None, None, "t", None,
+                               state_fn=lambda lag: None)
+
+
+def test_staged_carry_and_a_supplied_state_are_refused_together():
+    with pytest.raises(ValueError, match="carry .* and state_fn .* cannot be combined"):
+        FIT._follow_anchor(None, None, None, SD._cfg(), None, FIT.FitSettings(), {}, None, None, "t", None,
+                           carry=dict(r=0.0, dof_charged=0.0, moves_kept=0), state_fn=lambda lag: None)
+
+
+# ============================================================== current model and q floor
+def test_start_rule_and_a_supplied_state_are_refused_together():
+    """consistent_solve: the ramp-up choice on the starting geometry (start_rule) and a supplied state (state_fn)
+    cannot be combined; refused before any solve (no forward model is given)."""
+    with pytest.raises(ValueError, match="start_rule .* and state_fn .* cannot be combined"):
+        CM.consistent_solve(None, None, None, {}, SD._cfg(), start_rule=lambda asm: None,
+                            state_fn=lambda lag: None)
+
+
+def _assemble_inputs():
+    lag = SD._lag()
+    lag["phys"]["r_avg"] = np.full_like(lag["phys"]["psi_n"], SD.GEO.R0)
+    lag["phys"]["inv_r"] = np.full_like(lag["phys"]["psi_n"], 1.0 / SD.GEO.R0)
+    lag["dpsi"] = SD.GEO.DPSI
+    cfg = SD._cfg()
+    st = SD._steady(lag, SD.IP0, n=cfg.n_cells)
+    kin = SimpleNamespace(thermal_pressure_at=lambda psi_n, rho=None: 1.0e4 * (1.0 - np.asarray(psi_n, float)))
+    src = SimpleNamespace(jdotb_at=lambda ge, **kw: np.zeros_like(np.asarray(ge, float)),
+                          p_fast_at=lambda x, rho=None: np.zeros_like(np.asarray(x, float)))
+    return lag, kin, src, CurrentState(st.rho_faces, st.psi.copy(), st.psi_boundary, 0.02)
+
+
+@pytest.mark.parametrize("name", ["a_eta", "a_core"])
+def test_assemble_with_a_supplied_state_refuses_a_eta_and_a_core(name):
+    """A supplied state never applies a_eta (it would change the outer layer's conductivity only) or a_core: present
+    in the parameters (0 included), the assembly is refused."""
+    lag, kin, src, carried = _assemble_inputs()
+    CM.assemble(lag, kin, src, {}, SD._cfg(), SD.IP0, state=carried)          # without them: the series path
+    for v in (0.0, 0.1):
+        with pytest.raises(ValueError, match=f"supplied state \\(time series\\) refuses {name} .*{NOT_CARRIED}"):
+            CM.assemble(lag, kin, src, {name: v}, SD._cfg(), SD.IP0, state=carried)
+
+
+@pytest.mark.parametrize("opts", MODEL_OPTIONS, ids=MODEL_IDS)
+def test_assemble_with_a_supplied_state_refuses_the_corrected_state_floor_options(opts):
+    lag, kin, src, carried = _assemble_inputs()
+    msg = f"supplied state \\(time series\\) refuses {next(iter(opts))}=.*{NOT_CARRIED}"
+    with pytest.raises(ValueError, match=msg):
+        CM.assemble(lag, kin, src, {}, SD._cfg(**opts), SD.IP0, state=carried)
+
+
+@pytest.mark.parametrize("kw", [dict(mixing="complete"), dict(mixing="tapered"), dict(edge="smooth"),
+                                dict(fraction=0.8), dict(fraction=0.8, fraction_mixing="tapered")],
+                         ids=["mixing_complete", "mixing_tapered", "edge", "fraction", "fraction_mixing"])
+def test_floor_region_per_step_refuses_the_fixed_region_options(kw):
+    """ResistiveFloor: mixing, edge, fraction and fraction_mixing are defined for a fixed region; with the region
+    decided per step (rho_inv=None, the series' floor) each is refused, and the fixed region keeps them."""
+    with pytest.raises(ValueError, match="decided per step \\(rho_inv=None\\)"):
+        SAW.ResistiveFloor(None, 1.0, rho_inv=None, **kw)
+    faces = np.linspace(0.0, 1.0, 11)
+    rf = SAW.ResistiveFloor(None, 1.0, 0.3, faces, **kw)
+    assert rf.rho_inv == 0.3
+    plain = SAW.ResistiveFloor(None, 1.0)
+    assert plain.rho_inv is None and plain.mixing == "none" and plain.fraction == 1.0

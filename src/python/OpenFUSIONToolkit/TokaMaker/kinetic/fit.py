@@ -91,6 +91,11 @@ present.  With the q floor decided on the corrected state (``floor_state = "corr
 choice and of s_meas comes instead from the assembly of the model on the starting geometry, before any solve, and the
 first center is built once, with the term and the floor together (:data:`RAMP_MEASURE_START_RULE`; under "auto" for a
 rising measured current only): the floor is never evaluated on a ramp-free first state of a slice whose term is on.
+With ``CurrentModelSettings.floor_during_ramp = "off"`` (an option; default "apply") the choice and s_meas are made the
+same way, on the same starting-geometry assembly (before the term is on), and when the choice is on the floor is not
+applied in any later assembly of the fit -- the first center, every evaluation and Jacobian column, the refits of the
+moves (they carry the rate) and so the exported state (:data:`.current_model.FLOOR_DURING_RAMP_RULE`); the record
+says so (``record["floor_during_ramp"]``).
 
 The plasma current is fitted, not pinned (``FitSettings.ip_target = "fitted"``, default): whenever the
 Ip measurement row is one of the fit groups, ``ip_rel`` joins the parameters (also when it is not named
@@ -1298,6 +1303,17 @@ class KineticProfileModel(ProfileModel):
         q_tr = None if phys_c is None else phys_c.get("q_axis")
         q_s0 = (getattr(getattr(res_c, "solve", None), "stats", None) or {}).get("q_0")
         out["floor_effect"] = _cm.floor_effect_record(out["core"], q_chk, q_eq, q_tr, q_s0)
+        if getattr(cfg, "floor_during_ramp", "apply") != "apply":
+            # floor_during_ramp (current_model.FLOOR_DURING_RAMP_RULE): whether the floor was off in this fit because
+            # its ramp-up term is on (the term is carried by the parameters exactly when the fit's choice is on)
+            ramp_on = (None if center is None else
+                       _cm.ramp_rate(_cm.full_params(center.get("params"))) is not None)
+            out["floor_during_ramp"] = dict(
+                setting=cfg.floor_during_ramp, ramp_term_on=ramp_on,
+                floor_applied=(None if ramp_on is None else not ramp_on),
+                floor_off_because_ramp_term_on=ramp_on, rule=_cm.FLOOR_DURING_RAMP_RULE,
+                note=("no consistent center: see record['ramp'] for the choice" if center is None else
+                      "record only: the final center's parameters; nothing reads it"))
         # whether the floor's branch changed between the assemblies of this fit: a record only, nothing reads it
         out["floor_branch_record"] = _cm.branch_flip_record(_cm.current_branch_log(), branch_jacobians, out["core"])
         return out

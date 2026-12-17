@@ -60,6 +60,14 @@ Physics (all in Python, iterated with the geometry):
     not shrink to the axis).  What a fit met is recorded (``record["floor_corrected"]`` of :func:`.fit.reconstruct`:
     the final branch and region edge, and the Jacobian assemblies and accepted steps on the other side of the boundary
     from their center);
+    OPTIONAL mode rule of the corrected-state floor during a current ramp
+    (:attr:`CurrentModelSettings.floor_during_ramp`, :data:`FLOOR_DURING_RAMP`; ``"apply"`` by default, everything
+    above bit for bit).  ``"off"`` (needs ``floor_state = "corrected"``): an assembly whose parameters carry the ramp-up
+    term (``s_ramp`` given; a fit gives it exactly when its one ramp-up choice is on, ``fit.RAMP_RULES``) is the plain
+    steady state with every source, as with ``core_relaxation = "none"``, to the bit (:data:`FLOOR_DURING_RAMP_RULE`);
+    an assembly without the term is unchanged.  It is a rule tied to the fit's ramp-up choice, not a threshold on the
+    plasma state: the floor's time-averaged relaxed state is not used while the current is ramping.  Its core record
+    says so (``floor_during_ramp``, ``floor_applied`` False, the branch the floor would have taken);
   - ``"none"``: the plain steady state, q unconstrained.
 
   Every assembly records the treatment, ``q_floor``, whether the floor acted, the
@@ -354,6 +362,17 @@ CORE_RELAXATIONS = ("q_floor", "none")
 #: ``"model"`` (default; the model sources alone, the corrections' steady response added after the floor) or
 #: ``"corrected"`` (the steady state with every source -- model, corrections, core term, ramp-up term -- floored as one).
 FLOOR_STATES = ("model", "corrected")
+#: Whether the corrected-state q floor applies while the ramp-up term is on (:attr:`CurrentModelSettings.
+#: floor_during_ramp`, module docstring): ``"apply"`` (default) or ``"off"``.
+FLOOR_DURING_RAMP = ("apply", "off")
+#: The rule of ``floor_during_ramp = "off"`` (recorded with every assembly it applies to).
+FLOOR_DURING_RAMP_RULE = (
+    "floor_during_ramp 'off' (floor_state 'corrected'): an assembly whose parameters carry the ramp-up term (s_ramp "
+    "given, 0 included; a fit gives it exactly when its one ramp-up choice is on: 'held', or 'auto' resolved to "
+    "'held', kept by the refits of the moves) is the plain steady state with every source (model, corrections, "
+    "ramp-up term), as with core_relaxation 'none', to the bit: the q floor is not applied (no region, no flattening, "
+    "no mixing).  An assembly without the term is that of floor_during_ramp 'apply', to the bit.  A mode rule tied "
+    "to the ramp-up choice; no threshold on the plasma state")
 
 class ModelFailure(RuntimeError):
     """A model evaluation that cannot produce a profile."""
@@ -551,6 +570,10 @@ class CurrentModelSettings:
     # "q_floor" and core_radius "fixed"; left out of as_dict when "model".  Limitation: a reversed-shear corrected state
     # is left alone, so the state jumps where the axis q crosses the floor with an off-axis q below it (docstring)
     floor_state: str = "model"
+    # OPTIONAL mode rule of the corrected-state floor during a current ramp (FLOOR_DURING_RAMP, FLOOR_DURING_RAMP_RULE):
+    # "apply" (default) or "off" (the floor is not applied in an assembly that carries the ramp-up term); "off" needs
+    # floor_state "corrected"; left out of as_dict when "apply"
+    floor_during_ramp: str = "apply"
     # OPTIONAL radius of the core term's axis lobe (CORE_RADII): "fixed" (default, CORE_TERM_RHO_C) or "floor" (the q
     # floor's inversion radius of the same assembly, CORE_RADIUS_RULE; needs core_relaxation "q_floor"); used only when
     # a_core is given; left out of as_dict when "fixed"
@@ -607,6 +630,11 @@ class CurrentModelSettings:
             if self.core_radius != "fixed":
                 raise ValueError("floor_state 'corrected' decides the floor's region with the core term among the "
                                  "sources: the core term's radius cannot be that region (core_radius 'fixed' only)")
+        if self.floor_during_ramp not in FLOOR_DURING_RAMP:
+            raise ValueError(f"floor_during_ramp must be one of {FLOOR_DURING_RAMP}")
+        if self.floor_during_ramp != "apply" and self.floor_state != "corrected":
+            raise ValueError("floor_during_ramp 'off' is a rule of the corrected-state floor: it needs floor_state "
+                             "'corrected'")
         qf = float(self.q_floor)
         if not (np.isfinite(qf) and qf > 0.0):
             raise ValueError("q_floor must be finite and > 0")
@@ -653,6 +681,8 @@ class CurrentModelSettings:
             d.pop("floor_fraction_mixing", None)  # likewise
         if d.get("floor_state") == "model":
             d.pop("floor_state", None)           # likewise
+        if d.get("floor_during_ramp") == "apply":
+            d.pop("floor_during_ramp", None)     # likewise
         if d.get("core_radius") == "fixed":
             d.pop("core_radius", None)           # likewise
         if self.knots is None:
@@ -1322,6 +1352,8 @@ def assemble(lag, kin, src, params, cfg, ip):
     # OPTIONAL floor_state "corrected" (module docstring): the floor decided and applied on the steady state with every
     # source; the ramp-up term is then made from the model's plain steady state (it is one of those sources)
     on_corrected = cfg.core_relaxation == "q_floor" and getattr(cfg, "floor_state", "model") == "corrected"
+    # OPTIONAL floor_during_ramp "off" (FLOOR_DURING_RAMP_RULE): with the ramp-up term carried, no floor at all
+    ramp_floor_off = on_corrected and s_ramp is not None and getattr(cfg, "floor_during_ramp", "apply") == "off"
     if s_ramp is not None or radius_floor:
         # the MODEL's steady state (bootstrap + driven current, with the q floor where it acts) made first: the
         # OPTIONAL ramp-up term (ramp_term) is made from it, then given to the solver among the corrections' sources
@@ -1371,7 +1403,13 @@ def assemble(lag, kin, src, params, cfg, ip):
     sig_l = _interp(ge, sig_use, lx, log=True)
     saw = dict(active=False)
     sol_prof = sol
-    if on_corrected:
+    if ramp_floor_off:
+        # floor_during_ramp "off" with the ramp-up term carried: the plain steady state with every source (the state
+        # of core_relaxation "none"); the floor is not applied
+        state = sol.steady_state(rf)
+        floor_rec = _ramp_floor_off_record(sol, state, rf, cfg)
+        saw.update(mode="none: the q floor is not applied while the ramp-up term is on (floor_during_ramp 'off')")
+    elif on_corrected:
         # floor_state "corrected": the branch, the region and the flattening of the q floor decided on the steady state
         # with every source (model, corrections, core term, ramp-up term) and applied to it; with mixing (sawtooth eq.
         # F2 / F4) the solver's whole non-inductive source is mixed in the region
@@ -1541,6 +1579,22 @@ def assemble(lag, kin, src, params, cfg, ip):
         out["conductivity_correction"] = dyn["record"]
     _log_assembly(core)          # the floor's branch, to the open branch log: a record only
     return out
+
+
+def _ramp_floor_off_record(sol, state, rf, cfg):
+    """The core record of an assembly under :data:`FLOOR_DURING_RAMP_RULE` (a record only): the floor not applied,
+    why, and the plain state's q against the floor (its crossings and the branch the floor would have taken on it)."""
+    qf = float(cfg.q_floor)
+    q0 = _saw.face_q(state, sol.geometry_at(0.0).phi_b)
+    jmin = int(np.argmin(np.where(np.isfinite(q0), q0, np.inf)))
+    return dict(core_relaxation="q_floor", q_floor=qf, floor_state="corrected", floor_during_ramp="off",
+                floor_applied=False, floor_rule=FLOOR_DURING_RAMP_RULE, floor_branch=None,
+                branch_if_applied=_saw.floor_region(rf, q0, qf)["branch"], acted=False,
+                q_min_before=float(q0[jmin]), rho_q_min_before=float(rf[jmin]), q_axis_before=float(q0[0]),
+                q_edge=float(q0[-1]), rho_floor_crossings=_saw.floor_crossings(rf, q0, qf), rho_floor=None,
+                rho_floor_inner=None, n_cells_flattened=0, q_min_floored_uncorrected=float(q0[jmin]),
+                rho_q_min_floored_uncorrected=float(rf[jmin]), q_axis_floored_uncorrected=float(q0[0]),
+                q_floor_met_floored_uncorrected=bool(np.all(q0 >= qf)))
 
 
 def _floor_edge_kw(cfg):

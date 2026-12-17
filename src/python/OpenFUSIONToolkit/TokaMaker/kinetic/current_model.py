@@ -2179,6 +2179,10 @@ def _pass_merge_record(lag, asm):
     return out
 
 
+#: The parameters a start rule of :func:`consistent_solve` may add or change: the ramp-up rate and the fit's record of
+#: how it was formed (the measured rate and the inductive current, which no assembly reads); any other key added,
+#: removed or changed is refused.
+START_RULE_KEYS = ("s_ramp", "ramp_s_meas", "ramp_i_ind_A")
 #: The assembly a start rule of :func:`consistent_solve` is given (recorded with ``passes[0]["start_rule"]``).
 START_RULE_ASSEMBLY = (
     "the start rule's assembly: pass 0 on the starting geometry with the given parameters and the q floor not applied "
@@ -2271,9 +2275,10 @@ def _consistent_solve(fm, kin, src, params, cfg, ip, start, label, initial_profi
                              first_assembly=START_RULE_ASSEMBLY)
             if new_params is not None:
                 _a, _b = full_params(params), full_params(new_params)
-                if any(n_ not in _b or not np.array_equal(np.asarray(_a[n_]), np.asarray(_b[n_]))
-                       for n_ in _a if n_ != "s_ramp"):
-                    raise ValueError("start_rule may add or change the ramp-up rate s_ramp only")
+                if any(n_ not in _a or n_ not in _b or not np.array_equal(np.asarray(_a[n_]), np.asarray(_b[n_]))
+                       for n_ in set(_a) | set(_b) if n_ not in START_RULE_KEYS):
+                    raise ValueError("start_rule may add or change the ramp-up rate s_ramp (and the fit's record of "
+                                     "how it was formed) only")
                 params = new_params
             try:
                 asm_k = assemble(lag_k, kin, src, params, cfg, ipv)

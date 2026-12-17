@@ -257,7 +257,26 @@ def test_consistent_solve_start_rule_may_change_the_ramp_rate_only(monkeypatch):
     events = []
     fm = _cs_install(monkeypatch, events)
     kin, src = U._kin()
-    with pytest.raises(ValueError, match="s_ramp only"):
+    with pytest.raises(ValueError, match="may add or change the ramp-up rate s_ramp"):
         CM.consistent_solve(fm, kin, src, dict(s_bs=0.5), CM.CurrentModelSettings(r0=1.0), ip=1.0,
                             start_rule=lambda asm: dict(s_bs=0.6, s_ramp=0.7))
     assert "solve" not in events
+
+
+@pytest.mark.parametrize("returned", [dict(s_ramp=0.7, a_eta=0.4), dict(s_ramp=0.7, a_core=0.01),
+                                      dict(s_ramp=0.7, not_a_parameter=1.0), dict(s_ramp=0.7, s_bs=0.6)])
+def test_consistent_solve_start_rule_cannot_add_or_change_other_keys(monkeypatch, returned):
+    """Any key other than the ramp-up rate and its record, added (also an optional parameter absent from the given
+    parameters) or changed, is refused before any solve."""
+    events = []
+    fm = _cs_install(monkeypatch, events)
+    kin, src = U._kin()
+    with pytest.raises(ValueError, match="may add or change the ramp-up rate s_ramp"):
+        CM.consistent_solve(fm, kin, src, dict(s_bs=0.5), CM.CurrentModelSettings(r0=1.0), ip=1.0,
+                            start_rule=lambda asm: dict(dict(s_bs=0.5), **returned))
+    assert "solve" not in events
+
+
+def test_consistent_solve_start_rule_may_add_the_ramp_record_keys(monkeypatch):
+    res, events, _ = _cs(monkeypatch, lambda asm: dict(s_bs=0.5, s_ramp=0.7, ramp_s_meas=0.7, ramp_i_ind_A=2.0))
+    assert res.record["passes"][0]["start_rule"]["applied"] is True and "solve" in events

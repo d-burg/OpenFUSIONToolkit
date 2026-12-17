@@ -65,9 +65,13 @@ Physics (all in Python, iterated with the geometry):
     above bit for bit).  ``"off"`` (needs ``floor_state = "corrected"``): an assembly whose parameters carry the ramp-up
     term (``s_ramp`` given; a fit gives it exactly when its one ramp-up choice is on, ``fit.RAMP_RULES``) is the plain
     steady state with every source, as with ``core_relaxation = "none"``, to the bit (:data:`FLOOR_DURING_RAMP_RULE`);
-    an assembly without the term is unchanged.  It is a rule tied to the fit's ramp-up choice, not a threshold on the
-    plasma state: the floor's time-averaged relaxed state is not used while the current is ramping.  Its core record
-    says so (``floor_during_ramp``, ``floor_applied`` False, the branch the floor would have taken);
+    an assembly without the term is unchanged.  It is a rule tied to the fit's ramp-up choice: the floor's
+    time-averaged relaxed state is not used while the current is ramping.  Under ``ramp_rule = "held"`` (or "off") the
+    floor's on / off is the caller's mode alone; under the default ``ramp_rule = "auto"`` it follows the "auto" choice,
+    i.e. the threshold ``fit.RAMP_AUTO_MIN_RATE`` on the measured rate s_meas = (d|Ip|/dt) / I_ind formed once, on the
+    first center's starting-geometry assembly, so it is a switch decided by a threshold on that measure and held for
+    the whole fit.  Its core record says so (``floor_during_ramp``, ``floor_applied`` False, the branch the floor would
+    have taken);
   - ``"none"``: the plain steady state, q unconstrained.
 
   Every assembly records the treatment, ``q_floor``, whether the floor acted, the
@@ -372,7 +376,10 @@ FLOOR_DURING_RAMP_RULE = (
     "'held', kept by the refits of the moves) is the plain steady state with every source (model, corrections, "
     "ramp-up term), as with core_relaxation 'none', to the bit: the q floor is not applied (no region, no flattening, "
     "no mixing).  An assembly without the term is that of floor_during_ramp 'apply', to the bit.  A mode rule tied "
-    "to the ramp-up choice; no threshold on the plasma state")
+    "to the ramp-up choice: under ramp_rule 'held' or 'off' the caller's mode alone; under ramp_rule 'auto' (the "
+    "default) the floor is off for the whole fit exactly when the 'auto' choice is 'held', i.e. when s_meas = "
+    "(d|Ip|/dt) / I_ind, formed once on the first center's starting-geometry assembly, exceeds RAMP_AUTO_MIN_RATE: a "
+    "threshold on that measure decides whether the floor applies")
 
 class ModelFailure(RuntimeError):
     """A model evaluation that cannot produce a profile."""

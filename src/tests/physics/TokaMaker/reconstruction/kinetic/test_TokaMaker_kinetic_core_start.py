@@ -77,7 +77,8 @@ def _script(monkeypatch, script):
     def one_fit(fm, kin, src, cfg, settings=None, params0=None, start=None, initial_profiles=None, label="fit",
                 speed=None, start_box_out=None, defer_box=None, record_settings=None, jacobian_box=None):
         status, c = script[len(calls)]
-        calls.append(dict(label=label, free=tuple(settings.free), target=fm.target, start=start))
+        calls.append(dict(label=label, free=tuple(settings.free), target=fm.target, start=start,
+                          params0=None if params0 is None else dict(params0)))
         fm.n_solves += 10
         res = SimpleNamespace(status=status, chi2=dict(data=float(c), objective=float(c)), params={},
                               free=tuple(settings.free), record=dict(label=label, center=dict(snap=dict(n=len(calls)))))
@@ -152,7 +153,7 @@ def test_staged_start_stages_a_eta(monkeypatch):
     assert "a_eta" not in calls[0]["free"] and "a_eta" in calls[1]["free"]
     assert calls[0]["free"] == ("a_corr", "s_press")
     cs = fr.record["core_start"]
-    assert cs["staged_term"] == ["a_eta"] and cs["rule"] == FIT.CORE_START_RULE
+    assert cs["staged_term"] == ["a_eta"] and cs["rule"] == FIT.core_start_rule("a_eta")
     assert cs["base"]["objective"] == 50.0 and cs["final"]["objective"] == 40.0
 
 
@@ -163,3 +164,20 @@ def test_staged_record_with_a_core_has_no_staged_term_key(monkeypatch):
     st = FIT.FitSettings(free=FREE_CORE, core_bounds="two_sided", core_start="staged", anchor_follow=False)
     fr = FIT._reconstruct_entry(fm, None, None, None, st, {}, None, None, "t", None)
     assert "staged_term" not in fr.record["core_start"]
+
+
+@pytest.mark.parametrize("term, free", [("a_eta", ("a_corr", "s_press", "a_eta")), ("a_core", FREE_CORE)])
+def test_staged_term_absent_in_the_base_stage_and_freed_from_0(monkeypatch, term, free):
+    """A caller's start value of the staged term is not used: the base stage runs without the term, the second stage
+    starts it at 0; the recorded rule names the staged term."""
+    calls = _script(monkeypatch, [("converged", 50.0), ("converged", 40.0)])
+    fm = ScriptFM()
+    fm.snapshot = lambda: dict(target=fm.target, after_restore=True)
+    st = FIT.FitSettings(free=free, core_bounds="two_sided", core_start="staged", anchor_follow=False)
+    fr = FIT._reconstruct_entry(fm, None, None, None, st, {term: 0.3, "s_bs": 0.5}, None, None, "t", None)
+    assert calls[0]["params0"] == {"s_bs": 0.5}
+    assert calls[1]["params0"][term] == 0.0
+    rule = fr.record["core_start"]["rule"]
+    assert rule == FIT.core_start_rule(term) and f"{term} free from 0" in rule
+    assert ("a_core" in rule) == (term == "a_core")
+    assert FIT.core_start_rule("a_core") == FIT.CORE_START_RULE

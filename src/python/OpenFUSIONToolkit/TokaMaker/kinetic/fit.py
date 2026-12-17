@@ -388,18 +388,31 @@ CORE_BOUNDS = ("positive", "two_sided")
 #: How a fit with the core term free starts (:attr:`FitSettings.core_start`): ``"cold"`` (default; the fit as before
 #: the option) or ``"staged"`` (:data:`CORE_START_RULE`).
 CORE_STARTS = ("cold", "staged")
-#: The rule of ``core_start="staged"`` (recorded with the fit, ``record["core_start"]``).
-CORE_START_RULE = (
+#: The rule of ``core_start="staged"`` for a staged term (:func:`core_start_rule`; ``{term}`` the term, ``{absent}``
+#: what the base stage leaves out).
+CORE_START_RULE_TEMPLATE = (
     "two stages, each a whole fit under the same settings, stopping tests and keep rule of the moving anchor target: "
-    "(1) the base model, a_core not free (no core term), from the given start; (2) a_core free from 0, from the base "
+    "(1) the base model, {term} not free ({absent}), from the given start; (2) {term} free from 0, from the base "
     "stage's accepted center, parameters and anchor target.  The second stage continues the base stage's moving "
     "anchor target: its moves count against the same cap, and the significance rule's remaining tension, first-fit "
     "t_iso and charged dof are carried over (charged dof are subtracted in the returned fit).  The ramp rule 'auto' is "
     "decided once, by the base stage.  The returned fit is the second stage's; the base stage's numbers are recorded")
-#: The terms ``core_start="staged"`` stages (:data:`CORE_START_RULE`; at most one of them is free): the core term
-#: ``a_core`` or the core conductivity correction ``a_eta``.  The rule is the same for either: the base stage holds it
-#: at its start (0), the second stage frees it from the base stage's accepted center.
-STAGED_TERMS = ("a_core", "a_eta")
+#: The terms ``core_start="staged"`` stages (:func:`core_start_rule`; at most one of them is free) and what the base
+#: stage leaves out: the core term ``a_core`` or the core conductivity correction ``a_eta``.  The rule is the same for
+#: either: the base stage runs without it (a caller's start value of it is not used: 0, the term absent), the second
+#: stage frees it from 0 at the base stage's accepted center.
+STAGED_TERM_ABSENT = dict(a_core="no core term", a_eta="no core conductivity correction")
+STAGED_TERMS = tuple(STAGED_TERM_ABSENT)
+
+
+def core_start_rule(term):
+    """The rule of ``core_start="staged"`` with the staged term ``term`` (recorded with the fit,
+    ``record["core_start"]["rule"]``)."""
+    return CORE_START_RULE_TEMPLATE.format(term=term, absent=STAGED_TERM_ABSENT[term])
+
+
+#: The rule of ``core_start="staged"`` with the core term ``a_core`` (:func:`core_start_rule`).
+CORE_START_RULE = core_start_rule("a_core")
 #: First Jacobian step of ``a_core``.  HAND-SET, NOT APPROVED (no derivation).
 CORE_TERM_STEP0 = 0.004
 #: Trust cap of one LM step in ``a_core`` (used when ``FitSettings.max_step`` names no ``a_core``; the default
@@ -1977,13 +1990,15 @@ def _reconstruct_entry(fm, kin, src, cfg, settings, params0, start, initial_prof
 
 
 def _staged_core_start(fm, chain, st, params0, start, initial_profiles, label):
-    """``FitSettings.core_start = "staged"`` (:data:`CORE_START_RULE`): the base stage, then the fit with a_core free
-    from the base stage's accepted center; ``chain(given, settings, params0, start, initial_profiles, label, carry)``
+    """``FitSettings.core_start = "staged"`` (:func:`core_start_rule`): the base stage without the staged term, then
+    the fit with it free from 0 at the base stage's accepted center; ``chain(given, settings, params0, start, initial_profiles, label, carry)``
     is one whole fit with its moving anchor target (:func:`_reconstruct_entry`)."""
     t0, n0 = time.perf_counter(), fm.n_solves
     staged = [n for n in STAGED_TERMS if n in tuple(st.free)]
     base_st = replace(st, core_start="cold", free=tuple(n for n in st.free if n not in staged))
-    fr0 = chain(base_st, base_st, params0, start, initial_profiles, f"{label}:base")
+    # the base stage runs without the staged term: a start value of it given by the caller is not used
+    p_base = None if params0 is None else {k: v for k, v in dict(params0).items() if k not in staged}
+    fr0 = chain(base_st, base_st, p_base, start, initial_profiles, f"{label}:base")
     n_base, w_base = fm.n_solves - n0, round(time.perf_counter() - t0, 2)
     r0 = fr0.record if isinstance(getattr(fr0, "record", None), dict) else {}
     c0 = r0.get("center")
@@ -1996,7 +2011,9 @@ def _staged_core_start(fm, chain, st, params0, start, initial_profiles, label):
             fm.probe_correction = np.array(c0["probe_correction"], float)
         s1, p1, prof1 = fm.snapshot(), dict(fr0.params), None
     else:
-        s1, p1, prof1 = start, params0, initial_profiles
+        s1, p1, prof1 = start, dict(p_base or {}), initial_profiles
+    for n in staged:
+        p1[n] = 0.0                     # the second stage frees the staged term from 0
     full, ramp0 = _ramp_after_first_fit(replace(st, core_start="cold"), fr0)
     af0 = r0.get("anchor_follow") or {}
     carry = None
@@ -2014,7 +2031,7 @@ def _staged_core_start(fm, chain, st, params0, start, initial_profiles, label):
     ch0, ch = r0.get("chi2") or getattr(fr0, "chi2", None) or {}, getattr(fr, "chi2", None) or {}
     fr.record["settings"] = st.as_dict()
     fr.record["core_start"] = dict(
-        start="staged", rule=CORE_START_RULE, from_base_center=bool(from_base), carried=carry,
+        start="staged", rule=core_start_rule(staged[0]), from_base_center=bool(from_base), carried=carry,
         **({} if staged == ["a_core"] else dict(staged_term=list(staged))),
         base=dict(status=fr0.status, free=list(getattr(fr0, "free", None) or r0.get("free") or []),
                   objective=ch0.get("objective"), data=ch0.get("data"), prior=ch0.get("prior"), n_solves=n_base,

@@ -137,3 +137,29 @@ def test_significance_state_is_carried(monkeypatch):
     sg = fr.record["anchor_follow"]["significance"]
     assert sg["t_iso"] == 3.0 and sg["r"] == 0.25 and sg["dof_charged"] == 1.25 and len(calls) == 1
     assert fr.record["anchor_follow"]["n_moves_kept"] == 0 and "the cap of 2" in fr.record["anchor_follow"]["stop"]
+
+
+def test_staged_start_stages_a_eta(monkeypatch):
+    # the same rule with the core conductivity correction as the staged term: the base stage holds a_eta, the second
+    # stage frees it; the record names the staged term (a_core-staged records are unchanged)
+    st = FIT.FitSettings(free=("a_corr", "s_press", "a_eta"), core_start="staged")
+    assert st.as_dict()["core_start"] == "staged"
+    calls = _script(monkeypatch, [("converged", 50.0), ("converged", 40.0)])
+    fm = ScriptFM()
+    fm.snapshot = lambda: dict(target=fm.target, after_restore=True)
+    fr = FIT._reconstruct_entry(fm, None, None, None, replace(st, anchor_follow=False), {}, None, None, "t", None)
+    assert [c["label"] for c in calls] == ["t:base", "t"]
+    assert "a_eta" not in calls[0]["free"] and "a_eta" in calls[1]["free"]
+    assert calls[0]["free"] == ("a_corr", "s_press")
+    cs = fr.record["core_start"]
+    assert cs["staged_term"] == ["a_eta"] and cs["rule"] == FIT.CORE_START_RULE
+    assert cs["base"]["objective"] == 50.0 and cs["final"]["objective"] == 40.0
+
+
+def test_staged_record_with_a_core_has_no_staged_term_key(monkeypatch):
+    _script(monkeypatch, [("converged", 50.0), ("converged", 40.0)])
+    fm = ScriptFM()
+    fm.snapshot = lambda: dict(target=fm.target, after_restore=True)
+    st = FIT.FitSettings(free=FREE_CORE, core_bounds="two_sided", core_start="staged", anchor_follow=False)
+    fr = FIT._reconstruct_entry(fm, None, None, None, st, {}, None, None, "t", None)
+    assert "staged_term" not in fr.record["core_start"]

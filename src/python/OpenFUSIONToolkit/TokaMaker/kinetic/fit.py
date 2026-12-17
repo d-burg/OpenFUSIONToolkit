@@ -394,6 +394,10 @@ CORE_START_RULE = (
     "anchor target: its moves count against the same cap, and the significance rule's remaining tension, first-fit "
     "t_iso and charged dof are carried over (charged dof are subtracted in the returned fit).  The ramp rule 'auto' is "
     "decided once, by the base stage.  The returned fit is the second stage's; the base stage's numbers are recorded")
+#: The terms ``core_start="staged"`` stages (:data:`CORE_START_RULE`; at most one of them is free): the core term
+#: ``a_core`` or the core conductivity correction ``a_eta``.  The rule is the same for either: the base stage holds it
+#: at its start (0), the second stage frees it from the base stage's accepted center.
+STAGED_TERMS = ("a_core", "a_eta")
 #: First Jacobian step of ``a_core``.  HAND-SET, NOT APPROVED (no derivation).
 CORE_TERM_STEP0 = 0.004
 #: Trust cap of one LM step in ``a_core`` (used when ``FitSettings.max_step`` names no ``a_core``; the default
@@ -604,8 +608,8 @@ class FitSettings:
                              "free only with bound_handling='active_set' (or core_bounds='two_sided')")
         if self.core_start not in CORE_STARTS:
             raise ValueError(f"core_start must be one of {CORE_STARTS}")
-        if self.core_start == "staged" and "a_core" not in tuple(self.free):
-            raise ValueError("core_start 'staged' stages the core term: it needs a_core in free")
+        if self.core_start == "staged" and not set(STAGED_TERMS) & set(self.free):
+            raise ValueError("core_start 'staged' stages a core term: it needs a_core or a_eta in free")
         if "a_eta" in tuple(self.free) and "a_core" in tuple(self.free):
             raise ValueError("a_eta and a_core both adjust core current: choose one")
         if not isinstance(self.anchor_follow, bool):
@@ -1955,7 +1959,8 @@ def _staged_core_start(fm, chain, st, params0, start, initial_profiles, label):
     from the base stage's accepted center; ``chain(given, settings, params0, start, initial_profiles, label, carry)``
     is one whole fit with its moving anchor target (:func:`_reconstruct_entry`)."""
     t0, n0 = time.perf_counter(), fm.n_solves
-    base_st = replace(st, core_start="cold", free=tuple(n for n in st.free if n != "a_core"))
+    staged = [n for n in STAGED_TERMS if n in tuple(st.free)]
+    base_st = replace(st, core_start="cold", free=tuple(n for n in st.free if n not in staged))
     fr0 = chain(base_st, base_st, params0, start, initial_profiles, f"{label}:base")
     n_base, w_base = fm.n_solves - n0, round(time.perf_counter() - t0, 2)
     r0 = fr0.record if isinstance(getattr(fr0, "record", None), dict) else {}
@@ -1988,6 +1993,7 @@ def _staged_core_start(fm, chain, st, params0, start, initial_profiles, label):
     fr.record["settings"] = st.as_dict()
     fr.record["core_start"] = dict(
         start="staged", rule=CORE_START_RULE, from_base_center=bool(from_base), carried=carry,
+        **({} if staged == ["a_core"] else dict(staged_term=list(staged))),
         base=dict(status=fr0.status, free=list(getattr(fr0, "free", None) or r0.get("free") or []),
                   objective=ch0.get("objective"), data=ch0.get("data"), prior=ch0.get("prior"), n_solves=n_base,
                   wall_s=w_base, moves_kept=af0.get("n_moves_kept"), anchor_stop=af0.get("stop"),

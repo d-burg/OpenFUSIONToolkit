@@ -96,7 +96,8 @@ def test_time_dependent_region_branch_a_is_the_steady_rules_fallback_region():
     info = mod.region_info(st0)
     up = [c["rho"] for c in SAW.floor_crossings(rf, QC._fq(sol, st0), 1.0) if c["direction"] == "up"][-1]
     assert info["branch"] == "axis" and info["rho_inner"] == 0.0 and info["rho_inv"] == up
-    assert rec["q_floor_met"] is False and info["q_floor_met_steady"] is False    # why rho_inv == up holds here
+    # why rho_inv == up holds here
+    assert rec["q_floor_met_floored_uncorrected"] is False and info["q_floor_met_steady"] is False
     assert mod.region(st0) == (info["k"], up) and info["k"] == int(np.count_nonzero(rf[:-1] < up))
 
 
@@ -158,4 +159,5 @@ def test_time_dependent_geometry_is_evaluated_once_per_time_and_the_reuse_change
     assert not np.array_equal(sol.coefficients(0.0, rf).k_f, sol.coefficients(0.05, rf).k_f)
     _, rec, _ = SAW.resistive_floor_steady(sol, rf, 1.0, t=0.0125)
     _, rec2, _ = SAW.resistive_floor_steady(SE.interval_solver(*args)[0], rf, 1.0, t=0.0125)
-    assert rec["rho_floor"] == rec2["rho_floor"] and rec["q_axis_after"] == rec2["q_axis_after"]
+    assert rec["rho_floor"] == rec2["rho_floor"]
+    assert rec["q_axis_floored_uncorrected"] == rec2["q_axis_floored_uncorrected"]

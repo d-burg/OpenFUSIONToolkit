@@ -524,7 +524,8 @@ class ResistiveFloor:
         # the region: the single-slice region of the step's sources at this time (module docstring)
         _, rs, _ = resistive_floor_steady(self.solver, rf, self.q_floor, t=state.time)
         common = dict(state_branch=reg["branch"], q_axis_model_steady=rs["q_axis_before"],
-                      q_min_model_steady=rs["q_min_before"], q_floor_met_steady=rs["q_floor_met"],
+                      q_min_model_steady=rs["q_min_before"],
+                      q_floor_met_steady=rs["q_floor_met_floored_uncorrected"],
                       n_steady_states=rs["n_steady_states"], q=q)
         if rs["acted"]:
             w = _overlap_weights(rf, 0.0, rs["rho_floor"])

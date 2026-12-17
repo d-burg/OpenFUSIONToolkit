@@ -2146,13 +2146,16 @@ def consistent_solve(fm, kin, src, params, cfg, ip=None, start=None, label="cons
     source points only.
 
     ``start_rule`` (optional; the fit's ramp-up choice on the corrected-state floor path, fit module): a callable given
-    the assembly of pass 0 on the starting geometry, before any solve of the loop.  It returns None (the solve goes on
-    unchanged) or new parameters; pass 0 is then assembled again with them on the same geometry (no solve between) and
-    the loop goes on with them.  Anything it raises is not caught here.  The pass record notes it
-    (``passes[0]["start_rule"]``)."""
+    the start rule's assembly of pass 0 on the starting geometry (:data:`START_RULE_ASSEMBLY`: the given parameters,
+    the q floor not applied, not in the branch log), before any solve of the loop.  It returns None (the parameters are
+    kept) or new parameters; pass 0 is then assembled with the parameters kept or returned, under ``cfg``, on the same
+    geometry (no solve between), and the loop goes on with them.  Anything it raises is not caught here.  The pass
+    record notes it (``passes[0]["start_rule"]``)."""
     if cfg.r0 is None:
         raise ValueError("CurrentModelSettings.r0 (the reference major radius, device data) must be given before a "
                          "consistent solve")
+    if start_rule is not None and cfg.core_radius != "fixed":
+        raise ValueError("a start rule's assembly disables the q floor: it needs core_radius 'fixed'")
     hold = MergeHold()
     try:
         res = _consistent_solve(fm, kin, src, params, cfg, ip, start, label, initial_profiles, start_geometry, hold,
@@ -2174,6 +2177,26 @@ def _pass_merge_record(lag, asm):
     if isinstance(s, dict) and "hold" in s:
         out["knots"] = dict(s["hold"])
     return out
+
+
+#: The assembly a start rule of :func:`consistent_solve` is given (recorded with ``passes[0]["start_rule"]``).
+START_RULE_ASSEMBLY = (
+    "the start rule's assembly: pass 0 on the starting geometry with the given parameters and the q floor not applied "
+    "(core_relaxation 'none'; the floor moves current inside its region and leaves the ohmic + correction current "
+    "unchanged to round-off), not entered in the branch log; it is used by the start rule only")
+
+
+def _start_rule_assembly(lag, kin, src, params, cfg, ip):
+    """The assembly given to a start rule (:data:`START_RULE_ASSEMBLY`): ``cfg`` with the q floor disabled, outside
+    the open branch log."""
+    if cfg.core_relaxation == "q_floor":
+        cfg = replace(cfg, core_relaxation="none", floor_mixing="none", floor_edge="sharp", floor_fraction=1.0,
+                      floor_fraction_mixing="complete", floor_state="model", floor_during_ramp="apply")
+    token = _ASSEMBLY_LOG.set(None)
+    try:
+        return assemble(lag, kin, src, params, cfg, ip)
+    finally:
+        _ASSEMBLY_LOG.reset(token)
 
 
 def _consistent_solve(fm, kin, src, params, cfg, ip, start, label, initial_profiles, start_geometry, hold,
@@ -2231,29 +2254,33 @@ def _consistent_solve(fm, kin, src, params, cfg, ip, start, label, initial_profi
                                                          n_differ=0, n_guard_removed=0)
             else:
                 lag_k = evaluate_geometry(fm.gs, kin, cfg, hold=hold)
-            asm_k = assemble(lag_k, kin, src, params, cfg, ipv)
+            if k == 0 and start_rule is not None:
+                asm_s = _start_rule_assembly(lag_k, kin, src, params, cfg, ipv)
+            else:
+                asm_k = assemble(lag_k, kin, src, params, cfg, ipv)
         except (ModelFailure, ValueError, RuntimeError) as exc:
             return ConsistentResult(False, "model_failure", k, asm, lag, res,
                                     dict(passes=passes, reason=f"{type(exc).__name__}: {exc}", q_check=qrec),
                                     round(time.perf_counter() - t0, 3))
         start_rec = None
         if k == 0 and start_rule is not None:
-            # the caller's start rule on the starting geometry's assembly (no solve); new parameters -> pass 0 is
-            # assembled again with them on the same geometry
-            new_params = start_rule(asm_k)
-            start_rec = dict(applied=new_params is not None, first_assembly_wall_s=asm_k["wall_s"])
+            # the caller's start rule on the starting geometry's start-rule assembly (no solve, no floor); pass 0 is
+            # then assembled under cfg with the parameters kept or returned, on the same geometry
+            new_params = start_rule(asm_s)
+            start_rec = dict(applied=new_params is not None, first_assembly_wall_s=asm_s["wall_s"],
+                             first_assembly=START_RULE_ASSEMBLY)
             if new_params is not None:
                 _a, _b = full_params(params), full_params(new_params)
                 if any(n_ not in _b or not np.array_equal(np.asarray(_a[n_]), np.asarray(_b[n_]))
                        for n_ in _a if n_ != "s_ramp"):
                     raise ValueError("start_rule may add or change the ramp-up rate s_ramp only")
                 params = new_params
-                try:
-                    asm_k = assemble(lag_k, kin, src, params, cfg, ipv)
-                except (ModelFailure, ValueError, RuntimeError) as exc:
-                    return ConsistentResult(False, "model_failure", k, asm, lag, res,
-                                            dict(passes=passes, reason=f"{type(exc).__name__}: {exc}", q_check=qrec),
-                                            round(time.perf_counter() - t0, 3))
+            try:
+                asm_k = assemble(lag_k, kin, src, params, cfg, ipv)
+            except (ModelFailure, ValueError, RuntimeError) as exc:
+                return ConsistentResult(False, "model_failure", k, asm, lag, res,
+                                        dict(passes=passes, reason=f"{type(exc).__name__}: {exc}", q_check=qrec),
+                                        round(time.perf_counter() - t0, 3))
         rec = dict(k=k, geometry_wall_s=lag_k["wall_s"], assembly_wall_s=asm_k["wall_s"],
                    fractions=asm_k["fractions"], sawtooth_active=asm_k["sawtooth"].get("active"),
                    n_knots=asm_k["knots"].get("n"))

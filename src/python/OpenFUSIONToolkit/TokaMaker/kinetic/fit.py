@@ -88,9 +88,10 @@ rate) the "off" fit, bit for bit.  "off": no term.  The record carries ``ramp`` 
 current, the measure and its window, the lagged rate :data:`RAMP_LAGGED_RULE` as a record only, and the term at the
 first and the returned center; under "auto" also the threshold, the choice and its reason); with "off" nothing of it is
 present.  With the q floor decided on the corrected state (``floor_state = "corrected"``) the inductive current of the
-choice and of s_meas comes instead from the assembly of the model on the starting geometry, before any solve, and the
-first center is built once, with the term and the floor together (:data:`RAMP_MEASURE_START_RULE`; under "auto" for a
-rising measured current only): the floor is never evaluated on a ramp-free first state of a slice whose term is on.
+choice and of s_meas comes instead from the assembly of the model on the starting geometry, before any solve, with the
+q floor not applied (:data:`.current_model.START_RULE_ASSEMBLY`), and the first center is built once, with the term and
+the floor together (:data:`RAMP_MEASURE_START_RULE`; under "auto" for a rising measured current only): the floor is
+never evaluated on a ramp-free first state of a slice whose term is on.
 With ``CurrentModelSettings.floor_during_ramp = "off"`` (an option; default "apply") the choice and s_meas are made the
 same way, on the same starting-geometry assembly (before the term is on), and when the choice is on the floor is not
 applied in any later assembly of the fit -- the first center, every evaluation and Jacobian column, the refits of the
@@ -359,8 +360,9 @@ RAMP_MEASURE_RULE = (
 RAMP_MEASURE_START_RULE = (
     "floor_state 'corrected': s_meas = (d|Ip|/dt) / I_ind as in RAMP_MEASURE_RULE, but I_ind = the ohmic + correction "
     "current of the model's assembly on the STARTING geometry (the first pass of the first center, before any solve of "
-    "it; no term); the 'auto' choice is made from the same s_meas; the first center is then built once, with the term "
-    "(when on) and the floor together.  'held': s_ramp = s_meas")
+    "it; no term, and the q floor not applied: current_model.START_RULE_ASSEMBLY); the 'auto' choice is made from the "
+    "same s_meas; the first center is then built once, with the term (when on) and the floor together.  'held': "
+    "s_ramp = s_meas")
 #: The "auto" rule (recorded with the choice).
 RAMP_AUTO_RULE = (
     "s_meas is formed by RAMP_MEASURE_RULE at the first center, from the state already solved (no solve of its own); "

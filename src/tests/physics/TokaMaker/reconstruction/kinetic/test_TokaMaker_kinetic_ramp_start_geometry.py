@@ -13,8 +13,9 @@ start rule of ``current_model.consistent_solve``.
 * "auto" choosing "off" on the starting geometry is the fit without the term, solve for solve.
 * Nothing changes where the rule does not apply: the floor on the model state, no measured rate or a falling or flat
   one under "auto", the refits of the moving anchor (they hold the first fit's rate).
-* consistent_solve calls the start rule once, on pass 0, before any solve, and assembles pass 0 again with the
-  parameters it returns; it may change the ramp-up rate only.
+* consistent_solve calls the start rule once, on pass 0, before any solve, with an assembly that does not apply the
+  q floor and is not in the branch log, then assembles pass 0 under the settings with the parameters it keeps or
+  returns; it may change the ramp-up rate only.
 """
 from types import SimpleNamespace
 
@@ -141,12 +142,15 @@ def test_held_with_no_positive_inductive_current_is_refused(monkeypatch):
 
 # ---------------------------------------------------------------- consistent_solve's start rule
 def _cs_install(monkeypatch, events):
+    """Mocked geometry, assembly and solve.  Each assembly appends ("assemble", s_ramp, core treatment) to ``events``
+    and enters the branch log as the floor would (its treatment's branch)."""
     def geometry(gs, kin, cfg, hold=None):
         events.append("geometry")
         return dict(wall_s=0.0)
 
     def assemble(lag, kin, src, params, cfg, ip):
-        events.append(("assemble", CM.full_params(params).get("s_ramp")))
+        events.append(("assemble", CM.full_params(params).get("s_ramp"), cfg.core_relaxation))
+        CM._log_assembly(dict(floor_branch="axis" if cfg.core_relaxation == "q_floor" else None))
         x = np.linspace(0.0, 1.0, 3)
         return dict(wall_s=0.0, fractions={}, sawtooth={}, knots={}, jphi_cmp=np.ones(3), x=x, jphi=np.ones(3),
                     p=np.ones(3), currents_A=dict(ohmic=1.0, correction=0.0))
@@ -161,29 +165,92 @@ def _cs_install(monkeypatch, events):
     return SimpleNamespace(solve=solve, gs=None, ip_measured=1.0)
 
 
-def test_consistent_solve_start_rule_before_any_solve(monkeypatch):
+CFG_CORR = dict(r0=1.0, **CORR)
+
+
+def _cs(monkeypatch, rule, params=None, **cfg_kw):
     events = []
     fm = _cs_install(monkeypatch, events)
     kin, src = U._kin()
+    log, token = CM.open_branch_log()
+    try:
+        res = CM.consistent_solve(fm, kin, src, dict(s_bs=0.5) if params is None else params,
+                                  CM.CurrentModelSettings(**(cfg_kw or CFG_CORR)), ip=1.0, start_rule=rule)
+    finally:
+        CM.close_branch_log(token)
+    return res, events, log
+
+
+def test_consistent_solve_start_rule_before_any_solve(monkeypatch):
+    """The start rule is given an assembly with the floor not applied and outside the branch log; pass 0 is then
+    assembled once, under the settings, with the rule's parameters: one entry in the branch log, no ghost."""
+    seen = []
 
     def rule(asm):
-        events.append("rule")
+        seen.append(asm)
         return dict(s_bs=0.5, s_ramp=0.7)
 
-    res = CM.consistent_solve(fm, kin, src, dict(s_bs=0.5), CM.CurrentModelSettings(r0=1.0), ip=1.0,
-                              start_rule=rule)
-    assert events == ["geometry", ("assemble", None), "rule", ("assemble", 0.7), "solve"]
-    assert res.record["passes"][0]["start_rule"]["applied"] is True
+    res, events, log = _cs(monkeypatch, rule)
+    assert events == ["geometry", ("assemble", None, "none"), ("assemble", 0.7, "q_floor"), "solve"]
+    assert len(seen) == 1 and log == [dict(branch="axis", q_floor=None, q_axis_plain=None)]
+    st = res.record["passes"][0]["start_rule"]
+    assert st["applied"] is True and st["first_assembly"] == CM.START_RULE_ASSEMBLY
 
 
 def test_consistent_solve_start_rule_none_keeps_the_pass(monkeypatch):
+    """A rule that returns None: pass 0 is the assembly of the given parameters under the settings (the floor
+    applied), the same as without a rule; the rule's assembly is not in the branch log."""
+    res, events, log = _cs(monkeypatch, lambda asm: None)
+    assert events == ["geometry", ("assemble", None, "none"), ("assemble", None, "q_floor"), "solve"]
+    assert len(log) == 1 and log[0]["branch"] == "axis"
+    assert res.record["passes"][0]["start_rule"]["applied"] is False
+    _, ev0, log0 = _cs(monkeypatch, None)
+    assert ev0 == ["geometry", ("assemble", None, "q_floor"), "solve"] and log0 == log
+
+
+def test_consistent_solve_start_rule_never_sees_a_floor_refusal(monkeypatch):
+    """A floor that would refuse the ramp-free starting state cannot fail the solve before the rule runs: the rule's
+    assembly does not apply the floor."""
+    def rule(asm):
+        return dict(s_bs=0.5, s_ramp=0.7)
+
     events = []
     fm = _cs_install(monkeypatch, events)
+    plain = CM.assemble
+
+    def refusing(lag, kin, src, params, cfg, ip):
+        if cfg.core_relaxation == "q_floor" and CM.full_params(params).get("s_ramp") is None:
+            raise ValueError("q at the domain edge is below the floor")
+        return plain(lag, kin, src, params, cfg, ip)
+
+    monkeypatch.setattr(CM, "assemble", refusing)
     kin, src = U._kin()
-    res = CM.consistent_solve(fm, kin, src, dict(s_bs=0.5), CM.CurrentModelSettings(r0=1.0), ip=1.0,
-                              start_rule=lambda asm: None)
-    assert events == ["geometry", ("assemble", None), "solve"]
-    assert res.record["passes"][0]["start_rule"]["applied"] is False
+    res = CM.consistent_solve(fm, kin, src, dict(s_bs=0.5), CM.CurrentModelSettings(**CFG_CORR), ip=1.0,
+                              start_rule=rule)
+    assert res.status != "model_failure" and "solve" in events
+
+
+def test_consistent_solve_start_rule_needs_the_fixed_core_radius():
+    kin, src = U._kin()
+    with pytest.raises(ValueError, match="core_radius 'fixed'"):
+        CM.consistent_solve(SimpleNamespace(), kin, src, dict(s_bs=0.5),
+                            CM.CurrentModelSettings(r0=1.0, core_radius="floor"), ip=1.0, start_rule=lambda a: None)
+
+
+def test_start_rule_assembly_inductive_current_equals_the_floored_one():
+    """On a state where the floor acts, the ohmic + correction current of the start rule's assembly (floor not applied)
+    equals the floored assembly's to round-off (the floor moves current inside its region)."""
+    import test_TokaMaker_kinetic_current_model_corrections as T
+    lag, kin, src = T._fixture_inputs()
+    ip = 2.2 * T.IP0
+    for floor in (dict(floor_fraction=0.8, floor_fraction_mixing="tapered"), dict(floor_fraction=0.6), dict()):
+        cfg = CM.CurrentModelSettings(r0=T.GEO.R0, floor_state="corrected", **floor)
+        fl = CM.assemble(lag, kin, src, dict(a_corr=(0.03, -0.02, 0.01)), cfg, ip)
+        st = CM._start_rule_assembly(lag, kin, src, dict(a_corr=(0.03, -0.02, 0.01)), cfg, ip)
+        assert fl["core"]["acted"] and st["core"]["core_relaxation"] == "none"
+        i_fl = fl["currents_A"]["ohmic"] + fl["currents_A"]["correction"]
+        i_st = st["currents_A"]["ohmic"] + st["currents_A"]["correction"]
+        assert i_st == pytest.approx(i_fl, rel=1e-12, abs=0.0)
 
 
 def test_consistent_solve_start_rule_may_change_the_ramp_rate_only(monkeypatch):

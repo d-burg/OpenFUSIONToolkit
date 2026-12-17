@@ -800,28 +800,48 @@ def _ramp_start_record(settings, rs, center):
     return rec
 
 
+#: The source of the ramp block of a fit started from parameters that already carry the rate (``ramp_s_meas``): a
+#: later fit of the same reconstruction (a move, the second stage of a staged start).
+RAMP_HELD_SOURCE = "held from the starting parameters (an earlier fit of this reconstruction)"
+
+
 def _ramp_after_first_fit(base, fr):
     """Settings of the fits after the first of a reconstruction (the moves): under "auto", a first fit that chose
     "off" makes the later fits "off" (they start from parameters that carry no rate, so they would decide again from
     another state); a "held" choice is carried by the parameters (``ramp_s_meas``).  Returns ``(settings, the first
-    fit's ramp block or None)``."""
-    if base.ramp_rule != "auto":
+    fit's ramp block or None)`` (the block under "auto" and "held")."""
+    if base.ramp_rule == "off":
         return base, None
     r0 = (fr.record or {}).get("ramp") if isinstance(getattr(fr, "record", None), dict) else None
-    if isinstance(r0, dict) and r0.get("choice") == "off":
+    if base.ramp_rule == "auto" and isinstance(r0, dict) and r0.get("choice") == "off":
         return replace(base, ramp_rule="off"), r0
     return base, r0
 
 
 def _ramp_final_record(fr, r0):
-    """The returned fit's ramp block under "auto": the first fit's decision (a record only)."""
+    """The returned fit's ramp block (a record only): under "auto" a first fit that chose "off" gives its block.  A
+    returned fit that started from parameters carrying the rate (:data:`RAMP_HELD_SOURCE`: a kept move, the second
+    stage of a staged start) gets the first fit's block -- how s_meas was formed (its rule, measure, inductive current,
+    lagged rate, first-center term, choice) -- with its own term at the returned center (``final``) and what it
+    started from (``carried``).  The first fit returned itself: under "auto" the decision is restated, as before."""
     if r0 is None or not isinstance(getattr(fr, "record", None), dict):
         return
     if r0.get("choice") == "off":
         fr.record["ramp"] = r0
-    elif isinstance(fr.record.get("ramp"), dict):
-        fr.record["ramp"].update({k: r0[k] for k in ("rule", "choice", "reason", "threshold", "auto_rule", "s_meas")
-                                  if k in r0})
+        return
+    cur = fr.record.get("ramp")
+    if not isinstance(cur, dict):
+        return
+    if cur.get("source") == RAMP_HELD_SOURCE and r0.get("source") != RAMP_HELD_SOURCE:
+        out = {k: v for k, v in r0.items() if k != "final"}
+        out["carried"] = dict(source=RAMP_HELD_SOURCE, s_meas=cur.get("s_meas"), i_ind_A=cur.get("i_ind_A"),
+                              note="the returned fit started from an earlier fit's parameters, which carry s_meas; the "
+                                   "block states how that first fit formed it")
+        if "final" in cur:
+            out["final"] = cur["final"]
+        fr.record["ramp"] = out
+    elif r0.get("rule") == "auto":
+        cur.update({k: r0[k] for k in ("rule", "choice", "reason", "threshold", "auto_rule", "s_meas") if k in r0})
 
 
 def ramp_lagged_rate(history, t, tau, i_ind):
@@ -3035,8 +3055,7 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                         measure={k: v for k, v in meas.items() if k != "history"}, lagged=lag_rec,
                         first_center_term={k: v for k, v in asm_r.items() if k not in ("rule", "profile")})
         else:
-            rrec.update(source="held from the starting parameters (an earlier fit of this reconstruction)",
-                        s_meas=float(base["ramp_s_meas"]), i_ind_A=base.get("ramp_i_ind_A"))
+            rrec.update(source=RAMP_HELD_SOURCE, s_meas=float(base["ramp_s_meas"]), i_ind_A=base.get("ramp_i_ind_A"))
         rec["ramp"] = rrec
 
     def restore_center(c):
@@ -3650,8 +3669,9 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                                      # the measured noise, read by the significance keep rule of the moving target
                                      **({"noise": rec["noise"]} if settings.anchor_keep_rule == "significance"
                                         and "noise" in rec else {}),
-                                     # the "auto" ramp rule's choice, read by the moving target (decided once)
-                                     **({"ramp": rec["ramp"]} if settings.ramp_rule == "auto"
+                                     # the ramp rule's choice and how s_meas was formed, read by the moving
+                                     # target ("auto": decided once; both: the returned fit's ramp block)
+                                     **({"ramp": rec["ramp"]} if settings.ramp_rule != "off"
                                         and "ramp" in rec else {})))
     else:
         Jf, jf_info = jacobian(center, f"{label}:final")

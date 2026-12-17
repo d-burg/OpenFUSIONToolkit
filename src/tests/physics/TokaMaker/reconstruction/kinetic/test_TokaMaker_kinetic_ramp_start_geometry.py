@@ -72,7 +72,9 @@ def _fit(monkeypatch, rule, s, cfg_kw, moves=False, measure="rate"):
 @pytest.mark.parametrize("rule, s", [("held", 0.5), ("auto", 0.5), ("auto", 0.2)])
 @pytest.mark.parametrize("moves", (False, True))
 def test_first_center_built_once_with_term_and_floor(monkeypatch, rule, s, moves):
-    """The first center is one consistent solve, with the term from its first pass on; s_meas on I_START."""
+    """The first center is one consistent solve, with the term from its first pass on; s_meas on I_START.  The returned
+    fit's ramp block states how s_meas was formed also when the returned fit is a kept move (it then also states what
+    the move started from)."""
     out, _, log = _fit(monkeypatch, rule, s, CORR, moves=moves)
     s_start = s * RA.I_IND / I_START
     assert log[0][0] == "fit:center0" and log[0][3] and log[0][4] == s_start
@@ -80,12 +82,16 @@ def test_first_center_built_once_with_term_and_floor(monkeypatch, rule, s, moves
     assert sum(c[3] for c in log) == 1                   # the start rule only at the first fit's first center
     assert all(c[1] == s_start for c in log)             # every solve carries the term
     assert out.params["s_ramp"] == out.params["ramp_s_meas"] == s_start
-    if moves:
-        return
     rp = out.record["ramp"]
     assert rp["measure_rule"] == FIT.RAMP_MEASURE_START_RULE and rp["source"] == "starting geometry (no solve)"
-    assert rp["i_ind_A"] == I_START and rp["s_meas"] == s_start
+    assert rp["i_ind_A"] == I_START and rp["s_meas"] == s_start and rp["dip_dt_A_per_s"] == s * RA.I_IND
     assert "center0_ramp" not in rp and rp["first_center_term"]["s_ramp"] == s_start
+    assert rp["final"]["s_ramp"] == s_start and "measure" in rp and "lagged" in rp
+    if moves:
+        assert out.record["anchor_follow"]["n_moves_kept"] > 0
+        assert rp["carried"]["source"] == FIT.RAMP_HELD_SOURCE and rp["carried"]["s_meas"] == s_start
+    else:
+        assert "carried" not in rp
     if rule == "auto":
         assert rp["choice"] == "held" and rp["threshold"] == FIT.RAMP_AUTO_MIN_RATE
 
@@ -138,6 +144,37 @@ def test_held_with_no_positive_inductive_current_is_refused(monkeypatch):
     rs = FIT._RampAtStart("held", RA._meas(0.5), {}, lambda b: dict(b))
     with pytest.raises(ValueError, match="not positive"):
         rs(RA._asm(ohmic=-1.0, correction=0.0))
+
+
+def _fr(ramp):
+    return SimpleNamespace(record=dict(ramp=ramp))
+
+
+@pytest.mark.parametrize("rule", ["held", "auto"])
+def test_later_fit_ramp_block_is_the_first_fits_through_two_levels(rule):
+    """A staged start: the second stage's first fit holds the rate (RAMP_HELD_SOURCE), its kept move too; the returned
+    block is the base stage's first block (how s_meas was formed), with the returned fit's own final term."""
+    first = dict(rule=rule, measure_rule=FIT.RAMP_MEASURE_START_RULE, source="starting geometry (no solve)",
+                 dip_dt_A_per_s=1.0, i_ind_A=2.0, s_meas=0.5, measure=dict(dip_dt_A_per_s=1.0), lagged=dict(x=1),
+                 first_center_term=dict(s_ramp=0.5), final=dict(s_ramp=0.5, tag="base"))
+    if rule == "auto":
+        first.update(choice="held", reason="r", threshold=FIT.RAMP_AUTO_MIN_RATE, auto_rule=FIT.RAMP_AUTO_RULE)
+    held = dict(rule=rule, measure_rule=FIT.RAMP_MEASURE_RULE, source=FIT.RAMP_HELD_SOURCE, s_meas=0.5, i_ind_A=2.0)
+    stage2_first = dict(held, final=dict(s_ramp=0.5, tag="s2first"))
+    fr = _fr(dict(held, final=dict(s_ramp=0.5, tag="returned")))
+    FIT._ramp_final_record(fr, stage2_first)                # the moves of the second stage
+    FIT._ramp_final_record(fr, first)                       # the staged start
+    rp = fr.record["ramp"]
+    assert rp["measure_rule"] == FIT.RAMP_MEASURE_START_RULE and rp["first_center_term"] == dict(s_ramp=0.5)
+    assert rp["final"]["tag"] == "returned" and rp["carried"]["source"] == FIT.RAMP_HELD_SOURCE
+    assert {k: v for k, v in rp.items() if k not in ("final", "carried")} == \
+        {k: v for k, v in first.items() if k != "final"}
+    # the first fit returned itself: its block is unchanged
+    fb = _fr(dict(first))
+    FIT._ramp_final_record(fb, first)
+    assert fb.record["ramp"] == first
+    st = FIT.FitSettings(ramp_rule=rule, ramp_measure=dict(dip_dt_A_per_s=1.0))
+    assert FIT._ramp_after_first_fit(st, fb) == (st, first)
 
 
 # ---------------------------------------------------------------- consistent_solve's start rule

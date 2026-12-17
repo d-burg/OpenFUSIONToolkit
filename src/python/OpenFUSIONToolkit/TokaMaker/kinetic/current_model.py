@@ -2049,7 +2049,7 @@ def _knot_input(asm, x_in_cmp):
 
 
 def consistent_solve(fm, kin, src, params, cfg, ip=None, start=None, label="consistent",
-                     initial_profiles=None, start_geometry=None):
+                     initial_profiles=None, start_geometry=None, start_rule=None):
     """Iterate model evaluation and forward solve to full consistency (module docstring).
 
     ``fm`` is a :class:`.forward.ForwardModel`; ``start`` an optional snapshot (or psi array) to
@@ -2082,13 +2082,20 @@ def consistent_solve(fm, kin, src, params, cfg, ip=None, start=None, label="cons
     The next call decides afresh.  A geometry handed to pass 0 carries its own merge, the rule's on that state (a
     geometry whose merge differs from the rule's is not handed), and that merge is this call's decision.  The record
     gives the merge of each pass (``passes[k]["merge_hold"]``) and the counts of the call (``merge_hold``), with
-    source points only."""
+    source points only.
+
+    ``start_rule`` (optional; the fit's ramp-up choice on the corrected-state floor path, fit module): a callable given
+    the assembly of pass 0 on the starting geometry, before any solve of the loop.  It returns None (the solve goes on
+    unchanged) or new parameters; pass 0 is then assembled again with them on the same geometry (no solve between) and
+    the loop goes on with them.  Anything it raises is not caught here.  The pass record notes it
+    (``passes[0]["start_rule"]``)."""
     if cfg.r0 is None:
         raise ValueError("CurrentModelSettings.r0 (the reference major radius, device data) must be given before a "
                          "consistent solve")
     hold = MergeHold()
     try:
-        res = _consistent_solve(fm, kin, src, params, cfg, ip, start, label, initial_profiles, start_geometry, hold)
+        res = _consistent_solve(fm, kin, src, params, cfg, ip, start, label, initial_profiles, start_geometry, hold,
+                                start_rule)
     finally:
         hold.close()
     if hold.stats:
@@ -2108,7 +2115,8 @@ def _pass_merge_record(lag, asm):
     return out
 
 
-def _consistent_solve(fm, kin, src, params, cfg, ip, start, label, initial_profiles, start_geometry, hold):
+def _consistent_solve(fm, kin, src, params, cfg, ip, start, label, initial_profiles, start_geometry, hold,
+                      start_rule=None):
     """:func:`consistent_solve` under the merge hold ``hold``."""
     kin = kinetics_at(kin, params)
     t0 = time.perf_counter()
@@ -2167,9 +2175,29 @@ def _consistent_solve(fm, kin, src, params, cfg, ip, start, label, initial_profi
             return ConsistentResult(False, "model_failure", k, asm, lag, res,
                                     dict(passes=passes, reason=f"{type(exc).__name__}: {exc}", q_check=qrec),
                                     round(time.perf_counter() - t0, 3))
+        start_rec = None
+        if k == 0 and start_rule is not None:
+            # the caller's start rule on the starting geometry's assembly (no solve); new parameters -> pass 0 is
+            # assembled again with them on the same geometry
+            new_params = start_rule(asm_k)
+            start_rec = dict(applied=new_params is not None, first_assembly_wall_s=asm_k["wall_s"])
+            if new_params is not None:
+                _a, _b = full_params(params), full_params(new_params)
+                if any(n_ not in _b or not np.array_equal(np.asarray(_a[n_]), np.asarray(_b[n_]))
+                       for n_ in _a if n_ != "s_ramp"):
+                    raise ValueError("start_rule may add or change the ramp-up rate s_ramp only")
+                params = new_params
+                try:
+                    asm_k = assemble(lag_k, kin, src, params, cfg, ipv)
+                except (ModelFailure, ValueError, RuntimeError) as exc:
+                    return ConsistentResult(False, "model_failure", k, asm, lag, res,
+                                            dict(passes=passes, reason=f"{type(exc).__name__}: {exc}", q_check=qrec),
+                                            round(time.perf_counter() - t0, 3))
         rec = dict(k=k, geometry_wall_s=lag_k["wall_s"], assembly_wall_s=asm_k["wall_s"],
                    fractions=asm_k["fractions"], sawtooth_active=asm_k["sawtooth"].get("active"),
                    n_knots=asm_k["knots"].get("n"))
+        if start_rec is not None:
+            rec["start_rule"] = start_rec
         mh = _pass_merge_record(lag_k, asm_k)
         if mh:
             rec["merge_hold"] = mh

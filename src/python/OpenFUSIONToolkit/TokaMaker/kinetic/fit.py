@@ -87,7 +87,10 @@ above :data:`RAMP_AUTO_MIN_RATE` the fit is the "held" fit, otherwise (falling, 
 rate) the "off" fit, bit for bit.  "off": no term.  The record carries ``ramp`` (the rule, s_meas, the inductive
 current, the measure and its window, the lagged rate :data:`RAMP_LAGGED_RULE` as a record only, and the term at the
 first and the returned center; under "auto" also the threshold, the choice and its reason); with "off" nothing of it is
-present.
+present.  With the q floor decided on the corrected state (``floor_state = "corrected"``) the inductive current of the
+choice and of s_meas comes instead from the assembly of the model on the starting geometry, before any solve, and the
+first center is built once, with the term and the floor together (:data:`RAMP_MEASURE_START_RULE`; under "auto" for a
+rising measured current only): the floor is never evaluated on a ramp-free first state of a slice whose term is on.
 
 The plasma current is fitted, not pinned (``FitSettings.ip_target = "fitted"``, default): whenever the
 Ip measurement row is one of the fit groups, ``ip_rel`` joins the parameters (also when it is not named
@@ -346,6 +349,13 @@ RAMP_MEASURE_RULE = (
     "supplied by the front end with its window and trace), I_ind = the ohmic + correction current of the model at the "
     "FIRST center (before the term is switched on), held for the whole reconstruction (moves included); the first "
     "center is then re-evaluated with the term on.  'held': s_ramp = s_meas")
+#: How the measured ramp rate is formed with the q floor decided on the corrected state (recorded with the rule in
+#: place of RAMP_MEASURE_RULE).
+RAMP_MEASURE_START_RULE = (
+    "floor_state 'corrected': s_meas = (d|Ip|/dt) / I_ind as in RAMP_MEASURE_RULE, but I_ind = the ohmic + correction "
+    "current of the model's assembly on the STARTING geometry (the first pass of the first center, before any solve of "
+    "it; no term); the 'auto' choice is made from the same s_meas; the first center is then built once, with the term "
+    "(when on) and the floor together.  'held': s_ramp = s_meas")
 #: The "auto" rule (recorded with the choice).
 RAMP_AUTO_RULE = (
     "s_meas is formed by RAMP_MEASURE_RULE at the first center, from the state already solved (no solve of its own); "
@@ -696,6 +706,87 @@ def ramp_auto_choice(measure, assembly):
     else:
         why = "rate at or below the threshold"
     return "off", f"{why} (s_meas {s_meas:.6g}/s, threshold {RAMP_AUTO_MIN_RATE:g}/s)", dip, i_ind, s_meas
+
+
+class _RampAtStart:
+    """The ramp-up choice on the starting geometry (:data:`RAMP_MEASURE_START_RULE`): a start rule of
+    :func:`.current_model.consistent_solve`, called with the assembly of the first center's first pass (no solve).
+    It forms I_ind and s_meas, makes the "auto" choice, and with the term on returns the parameters with
+    ``s_ramp = s_meas`` (``base`` updated as the first-center path does).  Attributes after the call: ``called``,
+    ``auto`` (the "auto" record, or None for "held"), ``on``, ``dip``, ``i_ind``, ``s_meas``, ``params``."""
+
+    def __init__(self, rule, measure, base, to_params):
+        self.rule, self.measure, self.base, self.to_params = rule, measure, base, to_params
+        self.called = self.on = False
+        self.auto = self.dip = self.i_ind = self.s_meas = self.params = None
+
+    def __call__(self, assembly):
+        self.called = True
+        if self.rule == "auto":
+            choice, why, dip, i_ind, s_a = ramp_auto_choice(self.measure, assembly)
+            self.auto = dict(choice=choice, s_meas=s_a, reason=why, dip_dt_A_per_s=dip, i_ind_A=i_ind)
+            self.dip, self.i_ind, self.s_meas = dip, i_ind, s_a
+            if choice != "held":
+                return None
+        else:
+            self.dip = _ramp_dipdt(self.measure)
+            cur = assembly["currents_A"]
+            self.i_ind = float(cur["ohmic"]) + float(cur["correction"])
+            if not (np.isfinite(self.i_ind) and self.i_ind > 0.0):
+                raise ValueError(f"ramp-up term: the inductive current on the starting geometry is not positive "
+                                 f"({self.i_ind!r} A); the fit is refused")
+            self.s_meas = self.dip / self.i_ind
+        self.on = True
+        self.base["ramp_s_meas"] = self.s_meas
+        self.base["ramp_i_ind_A"] = self.i_ind
+        self.base["s_ramp"] = self.s_meas
+        self.params = self.to_params(self.base)
+        return self.params
+
+
+def _ramp_start_engages(model, settings, base):
+    """Whether the first center's ramp-up choice is made on the starting geometry (:data:`RAMP_MEASURE_START_RULE`):
+    the q floor decided on the corrected state, no rate carried by the starting parameters, and a term that can be on
+    ("held", or "auto" with a measured rising current: a falling or flat one makes "off" whatever I_ind is)."""
+    cfg = getattr(model, "cfg", None)
+    if cfg is None or getattr(cfg, "core_relaxation", None) != "q_floor" \
+            or getattr(cfg, "floor_state", "model") != "corrected":
+        return False
+    if base.get("ramp_s_meas") is not None:
+        return False
+    meas = settings.ramp_measure
+    if settings.ramp_rule == "held":
+        return True
+    return (settings.ramp_rule == "auto" and isinstance(meas, dict) and "dip_dt_A_per_s" in meas
+            and _ramp_dipdt(meas) > 0.0)
+
+
+def _ramp_start_record(settings, rs, center):
+    """The ramp block of a first center built by :data:`RAMP_MEASURE_START_RULE` (``rs`` the called
+    :class:`_RampAtStart`; ``center`` the first center, or None when it failed)."""
+    meas = settings.ramp_measure
+    rec = dict(rule=settings.ramp_rule, measure_rule=RAMP_MEASURE_START_RULE, source="starting geometry (no solve)")
+    if rs.auto is not None:
+        rec.update(rs.auto, threshold=RAMP_AUTO_MIN_RATE, auto_rule=RAMP_AUTO_RULE)
+    if isinstance(meas, dict):
+        rec["measure"] = {k: v for k, v in meas.items() if k != "history"}
+    if not rs.on:
+        return rec
+    rec.update(term_rule=_cm.RAMP_TERM_RULE, dip_dt_A_per_s=rs.dip, i_ind_A=rs.i_ind, s_meas=rs.s_meas)
+    if center is None:
+        return rec
+    asm_r = (center["res"].assembly or {}).get("ramp") or {}
+    tau = asm_r.get("tau_1_s")
+    lag_rec = dict(rule=RAMP_LAGGED_RULE, computed=False)
+    hist, t_meas = meas.get("history"), meas.get("t_s")
+    if hist is not None and t_meas is not None and tau is not None:
+        s_lag, cov_, n_h = ramp_lagged_rate(hist, float(t_meas), float(tau), rs.i_ind)
+        lag_rec.update(computed=True, s_lag=s_lag, coverage=cov_, n_samples=n_h, tau_1_s=float(tau),
+                       s_lag_over_s_meas=(s_lag / rs.s_meas if rs.s_meas != 0.0 else None))
+    else:
+        lag_rec["reason"] = "no history, slice time or tau_1 available"
+    rec.update(lagged=lag_rec, first_center_term={k: v for k, v in asm_r.items() if k not in ("rule", "profile")})
+    return rec
 
 
 def _ramp_after_first_fit(base, fr):
@@ -1049,8 +1140,10 @@ class FitResult:
     record: Dict[str, Any]
 
 
-def _consistent(fm, kin, src, params, cfg, start, label, initial_profiles=None, start_geometry=None):
+def _consistent(fm, kin, src, params, cfg, start, label, initial_profiles=None, start_geometry=None, start_rule=None):
     kw = {} if start_geometry is None else dict(start_geometry=start_geometry)
+    if start_rule is not None:
+        kw["start_rule"] = start_rule
     return _cm.consistent_solve(fm, kin, src, params, cfg, start=start, label=label,
                                 initial_profiles=initial_profiles, **kw)
 
@@ -1172,8 +1265,10 @@ class KineticProfileModel(ProfileModel):
     def prior_jac(self, names, settings):
         return _prior_jac(names, settings)
 
-    def evaluate(self, fm, params, start, label, initial_profiles=None, start_geometry=None):
+    def evaluate(self, fm, params, start, label, initial_profiles=None, start_geometry=None, start_rule=None):
         kw = {} if start_geometry is None else dict(start_geometry=start_geometry)
+        if start_rule is not None:
+            kw["start_rule"] = start_rule
         return _consistent(fm, self.kin, self.src, params, self.cfg, start, label, initial_profiles, **kw)
 
     def lagged_evaluate(self, fm, lag, params, label):
@@ -2756,9 +2851,15 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                          free=names, theta=(center["theta"] if center is not None else th).copy(), sigma=sig,
                          covariance=cov, chi2=chi, record=rec)
 
-    def evaluate(theta, start_state, lab, init_prof=None, ref_index=None, start_geometry=None):
+    def evaluate(theta, start_state, lab, init_prof=None, ref_index=None, start_geometry=None, start_rule=None):
         p = model.to_params(theta, names, base)
-        res = model.evaluate(fm, p, start_state, lab, init_prof, start_geometry=start_geometry)
+        if start_rule is None:
+            res = model.evaluate(fm, p, start_state, lab, init_prof, start_geometry=start_geometry)
+        else:
+            res = model.evaluate(fm, p, start_state, lab, init_prof, start_geometry=start_geometry,
+                                 start_rule=start_rule)
+            if start_rule.params is not None:
+                p = start_rule.params
         if not res.converged:
             return None, res
         r, idx, tab = residual_vector(fm, ms, groups, settings, coil_roles)
@@ -2816,18 +2917,36 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
         start = None
     if start is not None:
         fm.restore(start)
-    center, res0 = evaluate(th, None, f"{label}:center0", initial_profiles)
+    ramp_start = None
+    if _ramp_start_engages(model, settings, base):
+        # RAMP_MEASURE_START_RULE: the choice and s_meas on the starting geometry, the first center built once
+        if settings.ramp_rule == "held":
+            if settings.ramp_measure is None:
+                raise ValueError(f"ramp_rule={settings.ramp_rule!r} needs ramp_measure, the measured d|Ip|/dt at the "
+                                 "slice (a front end supplies it); the fit is refused")
+            _ramp_dipdt(settings.ramp_measure)
+        ramp_start = _RampAtStart(settings.ramp_rule, settings.ramp_measure, base,
+                                  lambda b: model.to_params(th, names, b))
+    center, res0 = evaluate(th, None, f"{label}:center0", initial_profiles, start_rule=ramp_start)
     rec["center0"] = dict(status=res0.status, passes=res0.passes, wall_s=res0.wall_s,
                           passes_record=res0.record.get("passes"), reason=res0.record.get("reason"),
                           q_check=res0.record.get("q_check"))
     if "merge_hold" in res0.record:
         rec["center0"]["merge_hold"] = res0.record["merge_hold"]
     if center is None:
+        if ramp_start is not None and ramp_start.called:
+            rec["ramp"] = _ramp_start_record(settings, ramp_start, None)
         return finish("failed_initial_consistency", None)
     ref_index = center["index"]
-    ramp_on = settings.ramp_rule == "held"
+    if ramp_start is not None:
+        if not ramp_start.called:
+            raise RuntimeError("the first center's start rule was not called")
+        rec["ramp"] = _ramp_start_record(settings, ramp_start, center)
+        if ramp_start.on and start_box is not None:
+            start_box["params"] = model.to_params(th, names, base)
+    ramp_on = settings.ramp_rule == "held" and ramp_start is None
     auto = None
-    if settings.ramp_rule == "auto":
+    if settings.ramp_rule == "auto" and ramp_start is None:
         # the "auto" rule (RAMP_AUTO_RULE): decided from the state already solved (no solve, no change of state); a fit
         # started from the parameters of an earlier fit that chose "held" (a move) keeps that choice and its s_meas
         auto = dict(rule="auto", threshold=RAMP_AUTO_MIN_RATE, auto_rule=RAMP_AUTO_RULE,

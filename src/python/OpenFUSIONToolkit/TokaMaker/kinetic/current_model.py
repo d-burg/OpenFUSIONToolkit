@@ -193,6 +193,23 @@ Every assembly that carries ``s_ramp`` (0 included) records the term (``assembly
 time ``tau_1`` of the Neumann eigenproblem ``-(k phi')' = lambda a phi``, ``s tau_1``, the shape at the axis and at
 rho_tor,norm 0.9, the current it moves and its least-squares equivalent in the three dipoles).
 
+OPTIONAL core conductivity correction (:func:`conductivity_correction`, one amplitude ``a_eta`` in units of
+``eta_star = 1 / sigma_bar``; absent unless given -- a fit frees it only when ``a_eta`` is named in
+``fit.FitSettings.free``): a correction term to the model's conductivity whose shape is tied to the neoclassical
+conductivity profile ``sigma_neo(rho)`` and whose size is the one fitted amplitude.  No physical mechanism is assumed;
+it is a fitted correction.  With ``d = a_eta * eta_star`` and ``eta_neo = 1 / sigma_neo``:
+
+.. code-block:: text
+
+    eta_eff(rho)   = d + sqrt(eta_neo(rho)^2 + d^2)
+    sigma_eff(rho) = sigma_neo(rho) * exp(-arcsinh(a_eta * sigma_neo(rho) / sigma_bar))     (the same, written stably)
+
+``sigma_bar`` the conductance-weighted mean conductivity (:func:`mean_parallel_conductivity`).  It equals ``sigma_neo``
+bit for bit at ``a_eta = 0``; ``a_eta > 0`` lowers the conductivity most where ``sigma_neo`` is largest and little where
+it is small, ``a_eta < 0`` raises it likewise; ``sigma_eff`` is a strictly increasing function of ``sigma_neo`` at every
+``a_eta``, so the radial ordering of ``sigma_neo`` is kept, and it is smooth in ``a_eta`` on the whole real line (no
+radius, cutoff or clip).  Every assembly that carries ``a_eta`` records ``assembly["conductivity_correction"]``.
+
 :func:`lagged_solve` (geometry-dependent inputs lagged from a center) is kept for callers that
 want it; the fit (:mod:`.fit`) now takes its Jacobian columns from consistent solves.
 
@@ -709,7 +726,15 @@ def full_params(params):
     # the OPTIONAL ramp-up term (ramp_term): present only when given
     if "s_ramp" in p:
         p["s_ramp"] = float(p["s_ramp"] if p["s_ramp"] is not None else 0.0)
+    # the OPTIONAL core conductivity correction's amplitude (conductivity_correction): present only when given
+    if "a_eta" in p:
+        p["a_eta"] = float(p["a_eta"] if p["a_eta"] is not None else 0.0)
     return p
+
+
+def conductivity_correction_amplitude(p):
+    """The core conductivity correction's amplitude ``a_eta`` of the (full) parameters ``p``: 0 when not in use."""
+    return float(p.get("a_eta", 0.0) or 0.0)
 
 
 def core_amplitude(p):
@@ -918,6 +943,62 @@ def bernstein_lobe(rho, m):
     u = np.clip(np.asarray(rho, dtype=float) ** 2, 0.0, 1.0)
     c = BERNSTEIN_LOBE_COEFFS[m_idx]
     return c * (u ** m_idx) * ((1.0 - u) ** (BERNSTEIN_DEGREE - m_idx))
+
+
+def mean_parallel_conductivity(lag, cfg):
+    '''! Conductance-weighted mean neoclassical parallel conductivity ``sigma_bar`` [S/m] and ``eta_star = 1 / sigma_bar``
+
+    Evaluates the total parallel conductance ``G = int_0^1 V' <1/R^2> sigma_neo / (2 pi F) drho`` and unit-conductivity
+    geometric weight ``U`` on the diffusion cells and outer layer so ``sigma_bar = G / U`` and ``eta_star = U / G``.
+
+    @param lag Lagged geometry dictionary from evaluate_geometry()
+    @param cfg CurrentModelSettings instance
+    @result dict with ``sigma_bar`` [S/m] and ``eta_star`` [Ohm m]
+    '''
+    geom, layer = lag["geom"], lag["layer"]
+    rf = CurrentState.uniform_faces(cfg.n_cells)
+    rc = 0.5 * (rf[1:] + rf[:-1])
+    h = np.diff(rf)
+    gc = geom.evaluate(rc, ["dvol_drho", "fpol", "avg_inv_r2"])
+    u_c = gc["dvol_drho"] * gc["avg_inv_r2"] / (2.0 * np.pi * gc["fpol"]) * h
+    sig_g, sig_l = _domain_arrays(lag, lag["sigma"], log=True)
+    sig_c = np.asarray(_dif.as_profile_function((geom.rho, sig_g), name="sigma")(0.0, rc), dtype=float)
+    g_c = u_c * sig_c
+    g_lay = float(layer.integral(layer.source_density(sig_l * layer.fpol * layer.avg_inv_r2)))
+    u_lay = float(layer.integral(layer.source_density(layer.fpol * layer.avg_inv_r2)))
+    g_tot = float(np.sum(g_c)) + g_lay
+    u_tot = float(np.sum(u_c)) + u_lay
+    if not (np.isfinite(g_tot) and g_tot > 0.0 and np.isfinite(u_tot) and u_tot > 0.0):
+        raise ModelFailure("non-positive neoclassical parallel conductance")
+    return dict(sigma_bar=float(g_tot / u_tot), eta_star=float(u_tot / g_tot))
+
+
+def conductivity_correction(lag, cfg, a_eta):
+    '''! The model's parallel conductivity with the core conductivity correction (module docstring)
+
+    ``eta_eff(rho) = d + sqrt(eta_neo(rho)^2 + d^2)``, ``d = a_eta * eta_star``, on the physics grid, ``eta_star = 1 /
+    sigma_bar`` of :func:`mean_parallel_conductivity`; evaluated as ``sigma_eff = sigma_neo * exp(-arcsinh(x))``,
+    ``x = a_eta * sigma_neo / sigma_bar``, which equals ``lag["sigma"]`` bit for bit at ``a_eta = 0``, is strictly
+    positive, a strictly increasing function of ``sigma_neo`` and smooth in ``a_eta`` for every finite ``a_eta``.
+
+    @param lag Lagged geometry dictionary from evaluate_geometry()
+    @param cfg CurrentModelSettings instance
+    @param a_eta The correction's amplitude in units of ``eta_star`` (finite)
+    @result dict with ``sigma`` array on the physics grid and its ``record``
+    '''
+    if isinstance(a_eta, (bool, np.bool_, str, bytes)):
+        raise ModelFailure(f"the conductivity correction's amplitude a_eta must be a finite number, got {a_eta!r}")
+    a = float(a_eta)
+    if not np.isfinite(a):
+        raise ModelFailure(f"the conductivity correction's amplitude a_eta must be finite, got {a_eta!r}")
+    sig_neo = np.asarray(lag["sigma"], dtype=float)
+    mc = mean_parallel_conductivity(lag, cfg)
+    x = a * (sig_neo / mc["sigma_bar"])
+    sig_eff = sig_neo * np.exp(-np.arcsinh(x))
+    rec = dict(a_eta=a, eta_star=mc["eta_star"], sigma_bar=mc["sigma_bar"],
+               sigma_axis_neo=float(sig_neo[0]), sigma_axis_eff=float(sig_eff[0]),
+               eta_ratio_eff_to_neo_axis=float(sig_neo[0] / sig_eff[0]))
+    return dict(sigma=sig_eff, record=rec)
 
 
 def correction_shapes(lag, cfg, ip):
@@ -1229,6 +1310,9 @@ def assemble(lag, kin, src, params, cfg, ip):
                 amplitude_fraction_of_ip=a,
             ))
     jni_ge = jbs + jcd + jcorr
+    a_eta = conductivity_correction_amplitude(p)
+    dyn = conductivity_correction(lag, cfg, a_eta) if "a_eta" in p else None
+    sig_use = lag["sigma"] if dyn is None else dyn["sigma"]
     a_core = core_amplitude(p)
     core_in = None
     rf = CurrentState.uniform_faces(cfg.n_cells)
@@ -1242,7 +1326,7 @@ def assemble(lag, kin, src, params, cfg, ip):
         # the MODEL's steady state (bootstrap + driven current, with the q floor where it acts) made first: the
         # OPTIONAL ramp-up term (ramp_term) is made from it, then given to the solver among the corrections' sources
         # (after the floor); the OPTIONAL core term with core_radius "floor" takes its radius from the floor's region
-        sol_m = build_solver(lag, jbs + jcd, ipv)
+        sol_m = build_solver(lag, jbs + jcd, ipv, sigma=sig_use)
         st_m = sol_m.steady_state(rf)
         if cfg.core_relaxation == "q_floor" and not on_corrected:
             st_f, floor_rec, sol_f_used = _saw.resistive_floor_steady(sol_m, rf, cfg.q_floor,
@@ -1279,12 +1363,12 @@ def assemble(lag, kin, src, params, cfg, ip):
         else:
             def extra(rho, _a=core_fn, _b=ramp_fn):
                 return _a(rho) + _b(rho)
-        sol = build_solver(lag, jni_ge, ipv, extra_jni=extra,
+        sol = build_solver(lag, jni_ge, ipv, sigma=sig_use, extra_jni=extra,
                            extra_layer=None if core_in is None else core_in["layer"])
     else:
-        sol = build_solver(lag, jni_ge, ipv)
+        sol = build_solver(lag, jni_ge, ipv, sigma=sig_use)
     lx = layer.psi_n
-    sig_l = _interp(ge, lag["sigma"], lx, log=True)
+    sig_l = _interp(ge, sig_use, lx, log=True)
     saw = dict(active=False)
     sol_prof = sol
     if on_corrected:
@@ -1306,7 +1390,7 @@ def assemble(lag, kin, src, params, cfg, ip):
         if pre_floor is not None:
             sol_m, st_m, st_f, floor_rec, sol_f_used = pre_floor
         else:
-            sol_m = build_solver(lag, jbs + jcd, ipv)
+            sol_m = build_solver(lag, jbs + jcd, ipv, sigma=sig_use)
             st_m = sol_m.steady_state(rf)
             st_f, floor_rec, sol_f_used = _saw.resistive_floor_steady(sol_m, rf, cfg.q_floor,
                                                                         mixing=cfg.floor_mixing,
@@ -1362,7 +1446,7 @@ def assemble(lag, kin, src, params, cfg, ip):
         lay = ~dom
         F_k = _interp(ge, F_ge, xqc)
         g1_k = _interp(ge, ph["inv_r2"], xqc)
-        jlay_ohm = _interp(ge, lag["sigma"], xqc[lay], log=True) * rate_layer * F_k[lay] * g1_k[lay]
+        jlay_ohm = _interp(ge, sig_use, xqc[lay], log=True) * rate_layer * F_k[lay] * g1_k[lay]
         jb[lay] = jlay_ohm + jb_ni[lay]
         kap = _interp(ge, kap_ge, xqc)
         rq = rmap.rho_of_psin(xq)
@@ -1452,6 +1536,9 @@ def assemble(lag, kin, src, params, cfg, ip):
     if ramp is not None:
         # the OPTIONAL ramp-up term's record (present whenever s_ramp is given, 0 included)
         out["ramp"] = ramp["record"]
+    if dyn is not None:
+        # the OPTIONAL core conductivity correction's record (present only when a_eta is given)
+        out["conductivity_correction"] = dyn["record"]
     _log_assembly(core)          # the floor's branch, to the open branch log: a record only
     return out
 

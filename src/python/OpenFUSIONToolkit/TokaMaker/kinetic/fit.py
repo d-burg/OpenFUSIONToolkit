@@ -54,6 +54,8 @@ name               meaning                                     default prior / b
                    the axis lobe inside rho_c 0.30 (or the     none ("two_sided").  Not free by default;
                    floor's inversion radius), returned over    "positive" only with bound_handling
                    the whole plasma                            "active_set" (hand-set values, not approved)
+``a_eta``          OPTIONAL core conductivity correction:      N(0, 0.50) (units of eta_star = 1 / sigma_bar);
+                   its amplitude ``d / eta_star``              unbounded.  Not free by default (provisional)
 =================  ==========================================  ======================================
 
 The OPTIONAL core term (:func:`.current_model.core_term_shape`; ``a_core`` named in ``free``): its prior, bounds, first
@@ -382,6 +384,16 @@ CORE_TERM_STEP0 = 0.004
 #: Trust cap of one LM step in ``a_core`` (used when ``FitSettings.max_step`` names no ``a_core``; the default
 #: ``max_step`` dictionary is unchanged).  HAND-SET, NOT APPROVED (the correction amplitudes' cap).
 CORE_TERM_MAX_STEP = 0.04
+#: The OPTIONAL core conductivity correction's amplitude ``a_eta`` (:func:`.current_model.conductivity_correction`):
+#: prior (mean, sigma) in units of ``eta_star = 1 / sigma_bar``; mean 0 is the neoclassical conductivity unchanged.
+#: PROVISIONAL HAND-SET TEST SETTINGS, NOT APPROVED: the prior width 0.50, the first step 0.004 and the step cap 0.50
+#: below (no derivation).
+A_ETA_PRIOR = (0.0, 0.50)
+A_ETA_BOUNDS = (-np.inf, np.inf)
+#: First Jacobian step of ``a_eta`` (provisional, not approved).
+A_ETA_STEP0 = 0.004
+#: Trust cap of one LM step in ``a_eta`` (one prior sigma; provisional, not approved).
+A_ETA_MAX_STEP = 0.50
 
 #: Parameter specifications: prior (mean, sigma; sigma None = no prior row), bounds, initial step.
 PARAMETERS = {
@@ -409,6 +421,10 @@ PARAMETERS = {
                    note="OPTIONAL core term (current_model.core_term_shape): fraction of |Ip| in the axis lobe inside "
                         "rho_c, returned over the whole plasma; not free by default; free only with bound_handling "
                         "'active_set'; prior, bounds, step and rho_c HAND-SET, NOT APPROVED"),
+    "a_eta": dict(prior=A_ETA_PRIOR, bounds=A_ETA_BOUNDS, step0=A_ETA_STEP0, unit="eta_star",
+                  note="OPTIONAL core conductivity correction's amplitude (current_model.conductivity_correction) "
+                       "in units of eta_star = 1 / sigma_bar; not free by default; prior and steps provisional, "
+                       "not approved"),
 }
 #: The note of ``a_core`` with ``core_bounds="two_sided"`` (:func:`_spec`).
 _CORE_NOTE_TWO_SIDED = ("OPTIONAL core term (current_model.core_term_shape): fraction of |Ip| in the axis lobe inside "
@@ -575,6 +591,8 @@ class FitSettings:
             raise ValueError(f"core_start must be one of {CORE_STARTS}")
         if self.core_start == "staged" and "a_core" not in tuple(self.free):
             raise ValueError("core_start 'staged' stages the core term: it needs a_core in free")
+        if "a_eta" in tuple(self.free) and "a_core" in tuple(self.free):
+            raise ValueError("a_eta and a_core both adjust core current: choose one")
         if not isinstance(self.anchor_follow, bool):
             raise ValueError("anchor_follow must be True or False")
         if not 0.0 < float(self.anchor_follow_fraction) <= 1.0:
@@ -761,6 +779,8 @@ def _step_cap(name, settings):
     key = "a_corr" if name.startswith("a_corr_") else name
     if key == "a_core" and key not in settings.max_step:
         return CORE_TERM_MAX_STEP
+    if key == "a_eta" and key not in settings.max_step:
+        return A_ETA_MAX_STEP
     return settings.max_step.get(key, FitSettings().max_step[key])
 
 
@@ -2711,6 +2731,17 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
             if asm_ct.get("core_radius"):
                 rec["core_term"].update(core_radius=asm_ct["core_radius"], core_radius_rule=asm_ct.get(
                     "core_radius_rule"))
+        if "a_eta" in names:
+            je = names.index("a_eta")
+            asm_cd = ((center["res"].assembly.get("conductivity_correction") if center is not None and getattr(
+                center.get("res"), "assembly", None) is not None else None) or {})
+            rec["conductivity_correction"] = dict(
+                a_eta=float(th_b[je]), sigma=(float(sig[je]) if np.isfinite(sig[je]) else None),
+                prior=list(model.spec("a_eta", settings)["prior"]),
+                step0=model.spec("a_eta", settings)["step0"], max_step=float(cap[je]),
+                eta_star=asm_cd.get("eta_star"), sigma_bar=asm_cd.get("sigma_bar"),
+                sigma_axis_neo=asm_cd.get("sigma_axis_neo"), sigma_axis_eff=asm_cd.get("sigma_axis_eff"),
+                eta_ratio_eff_to_neo_axis=asm_cd.get("eta_ratio_eff_to_neo_axis"))
         par = model.to_params(center["theta"] if center is not None else th, names, base)
         if rec.get("ramp") is not None and rec["ramp"].get("choice") != "off":
             # the ramp-up term at the returned center (a record)

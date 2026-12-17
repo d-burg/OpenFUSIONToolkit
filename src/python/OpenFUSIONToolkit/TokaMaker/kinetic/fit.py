@@ -2066,8 +2066,9 @@ SUPPLIED_STATE_RAMP_NOTE = "not applied (the series evolves the current)"
 def _check_supplied_state_settings(st, params0=None, cfg=None):
     """Refuse (ValueError) the fit settings a supplied state does not take (:data:`SUPPLIED_STATE_REFUSALS`),
     starting parameters ``params0`` that carry ``s_ramp`` (the supplied state does not take it), and what a supplied
-    state does not carry yet (:func:`.current_model.supplied_state_refusal`): the parameters a_eta and a_core in
-    ``params0`` or in the free set, and the current-model settings of ``cfg`` other than their defaults."""
+    state does not carry yet (:func:`.current_model.supplied_state_refusal`): the core term a_core in ``params0`` or
+    in the free set, and the current-model settings of ``cfg`` other than their defaults.  The core conductivity
+    correction a_eta is carried (the supplied state's conductivity is the one of the parameters' a_eta)."""
     bad = []
     if params0 is not None and "s_ramp" in params0:
         bad.append("starting parameters that carry s_ramp (params0)")

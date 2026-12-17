@@ -204,6 +204,18 @@ It is made at the first slice, at every ``steady_state_check_every``-th slice af
 (:func:`steady_state_check_skipped`), never a value of another slice.
 Slice solve counts exclude the check's solves, which its record states; the series total includes them.
 
+The core conductivity correction in a series (:data:`CORE_CONDUCTIVITY_SERIES_RULE`, recorded per slice as
+``core_conductivity_correction`` where the correction term is in use).  Where a fit of the series frees ``a_eta``
+(:func:`.current_model.conductivity_correction`), it is refitted at every fitted slice -- the first-slice fit and each
+filter fit -- under the single-slice prior, starting from the carried value, with no link between slices.  The value of
+the most recent fitted slice (the first-slice fit or an absorbed filter fit) is carried in the prediction's parameters
+and sets the conductivity at BOTH ends of the next interval (each end on its own geometry), of every steady state the
+series makes (the first slice's standing part, a filter trial's single-slice states) and of the steady-state check; a
+filter trial's departure of ``a_eta`` from the carried value acts through the single-slice states, as every other
+parameter.  A series of identical slices therefore stands still on the single-slice state with ``a_eta``.  Where no
+fit frees it and no starting parameter carries it, nothing of it is in the series (the plain conductivity of each
+slice).
+
 The vessel/eddy-current contribution through the previous slice's flux is not modeled.
 
 Numerical defaults (documented; each a setting): the carried state lives on ``n_cells`` uniform rho_tor,norm cells
@@ -260,10 +272,17 @@ CRASH_TIMES_REFUSAL = ("measured sawtooth crash times (sawtooth='crash_times', c
                        "in this module yet: the crash operator, the crash schedule and the measured-crash start of the "
                        "first slice are the next stage of the time-series port (sawtooth crash machinery); use "
                        "sawtooth='q_floor' (default) or 'off'")
-#: Why the single-slice options of the core model (core conductivity correction a_eta, core term a_core, the floor
-#: options of the corrected state, the staged start) are refused in a series in this build: the carried state, the
-#: intervals and the filter fits do not carry them, so a series would use them at the first slice only.
+#: Why the single-slice options of the core model (core term a_core, the floor options of the corrected state, the
+#: staged start) are refused in a series in this build: the carried state, the intervals and the filter fits do not
+#: carry them, so a series would use them at the first slice only.  The core conductivity correction a_eta is carried
+#: (:data:`CORE_CONDUCTIVITY_SERIES_RULE`).
 SERIES_NOT_CARRIED = "series mode does not carry it yet"
+#: The core conductivity correction ``a_eta`` in a series (module docstring; recorded with every slice that uses it).
+CORE_CONDUCTIVITY_SERIES_RULE = (
+    "refitted at every fitted slice where the fit frees it (the first-slice fit and each filter fit), under the "
+    "single-slice prior, starting from the carried value, with no link between slices; the value of the most recent "
+    "fitted slice is carried in the prediction's parameters and sets the conductivity at both ends of the next "
+    "interval and of every steady state the series makes")
 #: What a series does when its first-slice fit (:data:`FIT_START_MODES`) did not end ``"converged"``.
 INITIAL_FIT_POLICIES = ("refuse", "proceed_labeled")
 #: The plasma-current convention of a series (module docstring, "Plasma current in a series"; recorded).
@@ -491,6 +510,22 @@ def _jni(lag, kin, src, params):
     return p["s_bs"] * lag["jbs"] + jcd
 
 
+def _conductivity(lag, cfg, params):
+    """The conductivity on ``lag``'s physics grid under the parameters ``params``: with the core conductivity
+    correction (:func:`.current_model.conductivity_correction`, as :func:`.current_model.assemble` takes it) where the
+    parameters carry ``a_eta``, else ``lag["sigma"]`` itself."""
+    p = _cm.full_params(params)
+    if "a_eta" not in p:
+        return lag["sigma"]
+    return _cm.conductivity_correction(lag, cfg, _cm.conductivity_correction_amplitude(p))["sigma"]
+
+
+def _eta_of(params):
+    """The correction term ``a_eta`` the parameters carry, or None where they carry none."""
+    p = _cm.full_params(params)
+    return _cm.conductivity_correction_amplitude(p) if "a_eta" in p else None
+
+
 def _standing_source(lag, cfg, ip, amps):
     """The first slice's standing correction source ``sum_k A_k g_k`` on ``lag``'s physics grid: the steady-form
     shapes of a single-slice fit (:func:`.current_model.correction_shapes`), summed in the order of
@@ -501,36 +536,39 @@ def _standing_source(lag, cfg, ip, amps):
     return jc
 
 
-def _standing_part0(lag, jni_model, cfg, amps, ip, st0):
+def _standing_part0(lag, jni_model, cfg, amps, ip, st0, sigma=None):
     """The first slice's standing correction part ``(psi, psi_boundary)`` under the q floor: the plain steady state
     with the corrections among the sources minus the one without them (:func:`.current_model.assemble`, which adds
-    exactly this to the floored model state), on ``st0``'s faces."""
+    exactly this to the floored model state), on ``st0``'s faces; ``sigma`` the conductivity on the physics grid
+    (None: ``lag["sigma"]``; :func:`_conductivity`)."""
     ipv = abs(float(ip))
-    st_c = _cm.build_solver(lag, jni_model + _standing_source(lag, cfg, ipv, amps), ipv).steady_state(st0.rho_faces)
-    st_m = _cm.build_solver(lag, jni_model, ipv).steady_state(st0.rho_faces)
+    st_c = _cm.build_solver(lag, jni_model + _standing_source(lag, cfg, ipv, amps), ipv,
+                            sigma=sigma).steady_state(st0.rho_faces)
+    st_m = _cm.build_solver(lag, jni_model, ipv, sigma=sigma).steady_state(st0.rho_faces)
     return (np.asarray(st_c.psi, float) - np.asarray(st_m.psi, float), float(st_c.psi_boundary - st_m.psi_boundary))
 
 
 
-def _model_steady(lag, jni_model, ip, s, cfg, rf):
+def _model_steady(lag, jni_model, ip, s, cfg, rf, sigma=None):
     """The single-slice core-treated steady state of the model sources ``jni_model`` at the Ip target ``ip`` on the
     faces ``rf``: the floored steady state under the q floor (:func:`.sawtooth.resistive_floor_steady`, as
-    :func:`.current_model.assemble`), else the plain steady state."""
-    sol = _cm.build_solver(lag, jni_model, abs(float(ip)))
+    :func:`.current_model.assemble`), else the plain steady state; ``sigma`` as :func:`_standing_part0`."""
+    sol = _cm.build_solver(lag, jni_model, abs(float(ip)), sigma=sigma)
     if s.sawtooth == "q_floor":
         return _saw.resistive_floor_steady(sol, rf, cfg.q_floor)[0]
     return sol.steady_state(rf)
 
 
-def _correction_response(lag, jni_model, cfg, amps, ip, rf):
+def _correction_response(lag, jni_model, cfg, amps, ip, rf, sigma=None):
     """The plain steady response ``(psi, psi_boundary)`` of the correction source ``sum_k a_k g_k`` at the Ip target
     ``ip`` on the faces ``rf``: the plain steady state with it among the sources minus the one without (what
-    :func:`.current_model.assemble` adds to the floored model state); zero for zero amplitudes."""
+    :func:`.current_model.assemble` adds to the floored model state); zero for zero amplitudes; ``sigma`` as
+    :func:`_standing_part0`."""
     if amps is None or not any(float(a) != 0.0 for a in amps):
         return np.zeros(rf.size - 1), 0.0
     ipv = abs(float(ip))
-    st_c = _cm.build_solver(lag, jni_model + _standing_source(lag, cfg, ipv, amps), ipv).steady_state(rf)
-    st_m = _cm.build_solver(lag, jni_model, ipv).steady_state(rf)
+    st_c = _cm.build_solver(lag, jni_model + _standing_source(lag, cfg, ipv, amps), ipv, sigma=sigma).steady_state(rf)
+    st_m = _cm.build_solver(lag, jni_model, ipv, sigma=sigma).steady_state(rf)
     return np.asarray(st_c.psi, float) - np.asarray(st_m.psi, float), float(st_c.psi_boundary - st_m.psi_boundary)
 
 
@@ -539,25 +577,29 @@ def _single_slice_state(lag, sl, cfg, s, params, ip, rf):
     (what :func:`.current_model.assemble` makes without a supplied state, the series' core treatment in place of
     ``cfg.core_relaxation``), as ``(psi, psi_boundary, part)``: under the q floor the floored steady state of the model
     sources plus the plain steady response of the correction source (``part``, ``(psi, psi_boundary)``, the standing
-    correction part); otherwise the plain steady state with the corrections among the sources (``part`` None)."""
+    correction part); otherwise the plain steady state with the corrections among the sources (``part`` None).  The
+    conductivity is the one of the parameters' core conductivity correction (:func:`_conductivity`)."""
     jni = _jni(lag, sl.kinetics, sl.sources, params)
     amps = tuple(float(v) for v in _cm.full_params(params)["a_corr"])
+    sig = _conductivity(lag, cfg, params)
     if s.sawtooth == "q_floor":
-        m = _model_steady(lag, jni, ip, s, cfg, rf)
-        r = _correction_response(lag, jni, cfg, amps, ip, rf)
+        m = _model_steady(lag, jni, ip, s, cfg, rf, sigma=sig)
+        r = _correction_response(lag, jni, cfg, amps, ip, rf, sigma=sig)
         return np.asarray(m.psi, float) + r[0], float(m.psi_boundary) + r[1], r
     if any(a != 0.0 for a in amps):
         jni = jni + _standing_source(lag, cfg, abs(float(ip)), amps)
-    m = _model_steady(lag, jni, ip, s, cfg, rf)
+    m = _model_steady(lag, jni, ip, s, cfg, rf, sigma=sig)
     return np.asarray(m.psi, float), float(m.psi_boundary), None
 
 
 def _model_change(params, p_pred):
-    """True when ``params`` differ from the prediction's ``p_pred`` in the amplitudes, the Ip target or the source
-    multipliers (what a filter fit's trial changes in the state beyond the geometry)."""
+    """True when ``params`` differ from the prediction's ``p_pred`` in the amplitudes, the Ip target, the source
+    multipliers or the core conductivity correction (what a filter fit's trial changes in the state beyond the
+    geometry)."""
     pp, p0 = _cm.full_params(params), _cm.full_params(p_pred)
     return (tuple(float(v) for v in pp["a_corr"]) != tuple(float(v) for v in p0["a_corr"])
-            or any(float(pp[k]) != float(p0[k]) for k in ("ip_rel", "s_bs", "s_cd")))
+            or any(float(pp[k]) != float(p0[k]) for k in ("ip_rel", "s_bs", "s_cd"))
+            or _cm.conductivity_correction_amplitude(pp) != _cm.conductivity_correction_amplitude(p0))
 
 
 def _refit_state(lag, ref, sl, cfg, s, p_pred, params, amps_prev, ip_pred):
@@ -580,7 +622,8 @@ def _refit_state(lag, ref, sl, cfg, s, p_pred, params, amps_prev, ip_pred):
     pp, p0 = _cm.full_params(params), _cm.full_params(p_pred)
     a_new = tuple(float(v) for v in pp["a_corr"])
     a_old = (0.0,) * len(a_new) if amps_prev is None else tuple(float(v) for v in amps_prev)
-    same_model = all(float(pp[k]) == float(p0[k]) for k in ("ip_rel", "s_bs", "s_cd"))
+    same_model = (all(float(pp[k]) == float(p0[k]) for k in ("ip_rel", "s_bs", "s_cd"))
+                  and _cm.conductivity_correction_amplitude(pp) == _cm.conductivity_correction_amplitude(p0))
     rf = end.rho_faces
     meta = dict(end.meta or {})
     if a_new == a_old and same_model and lag is ref["lag"]:
@@ -608,10 +651,14 @@ def _refit_state(lag, ref, sl, cfg, s, p_pred, params, amps_prev, ip_pred):
     return st, amps, rec
 
 
-def interval_solver(lag0, lag1, jni0, jni1, t0, t1, ip0, ip1):
+def interval_solver(lag0, lag1, jni0, jni1, t0, t1, ip0, ip1, sigma0=None, sigma1=None):
     """Time-dependent :class:`CurrentDiffusion` on ``[t0, t1]`` between two slices' lagged inputs
     (module docstring).  The outer layer's ``|F|`` at the last closed surface is linear in time between the two
-    slices' values (consistent with the domain's ``F`` at both ends)."""
+    slices' values (consistent with the domain's ``F`` at both ends).  ``sigma0`` / ``sigma1``: the conductivity at
+    each end on that end's physics grid (None: the slice's own ``lag["sigma"]``; the core conductivity correction,
+    :func:`_conductivity`)."""
+    sg0 = lag0["sigma"] if sigma0 is None else sigma0
+    sg1 = lag1["sigma"] if sigma1 is None else sigma1
     g0, g1 = lag0["geom"], lag1["geom"]
     if not np.array_equal(g0.rho, g1.rho):
         g1 = g1.resample(g0.rho)
@@ -620,12 +667,12 @@ def interval_solver(lag0, lag1, jni0, jni1, t0, t1, ip0, ip1):
         g.dphib_dt = 0.0
     sched = GeometrySchedule([t0, t1], geos)
     rho = g0.rho
-    s0, _ = _cm._domain_arrays(lag0, lag0["sigma"], log=True)
-    s1, _ = _cm._domain_arrays(lag1, lag1["sigma"], log=True)
+    s0, _ = _cm._domain_arrays(lag0, sg0, log=True)
+    s1, _ = _cm._domain_arrays(lag1, sg1, log=True)
     j0, _ = _cm._domain_arrays(lag0, jni0)
     j1, _ = _cm._domain_arrays(lag1, jni1)
-    a0, b0, f0 = _layer_integrals(lag0, lag0["sigma"], jni0)
-    a1, b1, f1 = _layer_integrals(lag1, lag1["sigma"], jni1)
+    a0, b0, f0 = _layer_integrals(lag0, sg0, jni0)
+    a1, b1, f1 = _layer_integrals(lag1, sg1, jni1)
     c0, c1 = float(lag0["psi_n_edge"]), float(lag1["psi_n_edge"])
     if abs(c0 - c1) > 1e-12:
         raise ValueError(f"domain edge changed between slices ({c0} -> {c1}): not supported")
@@ -1180,6 +1227,8 @@ def _run_series(fm, slices, cfg, settings=None, start_psi=None, initial_profiles
                       correction_size=_correction_size(fr.params, cfg0, fit0),
                       ramp=fr.record.get("ramp"),
                       settings=fr.record.get("settings"))     # the settings the fit used (its own record)
+        if _eta_of(fr.params) is not None:
+            fitrec["a_eta"] = _eta_of(fr.params)
         cce0 = fr.record.get("correction_core_effect")
         branch0 = fr.record.get("floor_branch_record")
         params0 = fr.params
@@ -1218,6 +1267,8 @@ def _run_series(fm, slices, cfg, settings=None, start_psi=None, initial_profiles
                                                         vacuum_F0=f0rec0, correction_core_effect=cce0,
                                                         floor_branch_record=branch0,
                                                         ip_fitted=bool(fitrec and "ip_rel" in fitrec["free"])))
+    rec0.update(_eta_slice_record(None, fitrec, res0.assembly if res0.converged else None, _eta_of(params0),
+                                  "first-slice fit"))
     # the pressure factor over the series (module docstring, "Pressure factor in a series"): fitted per slice, or
     # held from the first-slice fit under the explicit option pressure_factor_hold
     press_held, press_rec = _pressure_factor_held(s, fitrec, params0)
@@ -1259,6 +1310,9 @@ def _run_series(fm, slices, cfg, settings=None, start_psi=None, initial_profiles
     st0 = res0.assembly["state"]
     lag_prev = res0.lag
     jni_prev = _jni(lag_prev, sl0.kinetics, sl0.sources, params0)
+    # the core conductivity correction carried to the next interval (CORE_CONDUCTIVITY_SERIES_RULE): the first slice's
+    # value where its parameters carry one, else none
+    eta_carry = _eta_of(params0)
     # the first slice's corrections as a standing source of every later interval (default; module docstring)
     st_amps = None
     if s.first_slice_corrections == "standing_source" and mode in FIT_START_MODES:
@@ -1267,7 +1321,8 @@ def _run_series(fm, slices, cfg, settings=None, start_psi=None, initial_profiles
             st_amps = a0
     meta0 = dict(initial_mode=mode, ip_A=ip_c0)
     if st_amps is not None and s.sawtooth == "q_floor":
-        meta0["standing_correction_part"] = _standing_part0(lag_prev, jni_prev, cfg0, st_amps, ip_c0, st0)
+        meta0["standing_correction_part"] = _standing_part0(lag_prev, jni_prev, cfg0, st_amps, ip_c0, st0,
+                                                            sigma=_conductivity(lag_prev, cfg0, params0))
     carried = CurrentState(st0.rho_faces, st0.psi, st0.psi_boundary, times[0], meta0)
     out["slices"][-1]["carried_state"] = _state_record(carried)
     out["first_slice_corrections"] = dict(rule=s.first_slice_corrections,
@@ -1316,6 +1371,8 @@ def _run_series(fm, slices, cfg, settings=None, start_psi=None, initial_profiles
                       a_corr=tuple(st_amps) if st_amps is not None else (0.0,) * n_corr)
         if press_held is not None:      # pressure_factor_hold: held from the first-slice fit (where it freed s_press)
             p_pred["s_press"] = press_held
+        if eta_carry is not None:       # the carried core conductivity correction (CORE_CONDUCTIVITY_SERIES_RULE)
+            p_pred["a_eta"] = eta_carry
         # a filter fit starts s_press at the carried value (the most recent fitted slice's; a start point only: the
         # prior's center and width are the single-slice ones); one that does not free it holds that value fixed
         p_start = dict(p_pred)
@@ -1351,12 +1408,17 @@ def _run_series(fm, slices, cfg, settings=None, start_psi=None, initial_profiles
                 m0, m1 = jni_prev + shapes_prev["standing"], jni1 + _standing_source(lag, cfg, ip1, st_amps)
                 if s.sawtooth != "q_floor":
                     j0, j1 = m0, m1
-            sol, info = interval_solver(lag_prev, lag, j0, j1, tp, t1, ip0, ip1)
+            # the conductivity at both ends: the carried core conductivity correction where the prediction carries one
+            # (each end on its own geometry), else each slice's own
+            if "sigma" not in shapes_prev:
+                shapes_prev["sigma"] = _conductivity(lag_prev, cfg, p_pred)
+            sg0, sg1 = shapes_prev["sigma"], _conductivity(lag, cfg, p_pred)
+            sol, info = interval_solver(lag_prev, lag, j0, j1, tp, t1, ip0, ip1, sigma0=sg0, sigma1=sg1)
             core = None
             if s.sawtooth == "q_floor":
                 # the floor acts on the model state after every step; the standing corrections' part is advanced with
                 # the plain resistivity (advance_q_floor)
-                sol_s = (interval_solver(lag_prev, lag, m0, m1, tp, t1, ip0, ip1)[0]
+                sol_s = (interval_solver(lag_prev, lag, m0, m1, tp, t1, ip0, ip1, sigma0=sg0, sigma1=sg1)[0]
                          if st_amps is not None else None)
                 end, core = advance_q_floor(sol, carried, t1, s, s.dt_max, cfg.q_floor, sol_standing=sol_s)
                 events, states = [], []
@@ -1408,10 +1470,13 @@ def _run_series(fm, slices, cfg, settings=None, start_psi=None, initial_profiles
                      correction_core_effect=cce, wall_total_s=round(time.perf_counter() - tk0, 2),
                      floor_branch_record=_branch_record(blog, res, (filt or {}).get("floor_branch_record")))
         st_next = st_amps
+        eta_next = eta_carry
         if res.converged and filt and filt.get("absorbed"):
             # the refitted amplitudes stand from this slice on (module docstring)
             st_next = tuple(float(v) for v in filt["a_corr"])
             n_absorbed += 1
+            if filt.get("a_eta") is not None:      # the refitted core conductivity correction is carried on
+                eta_next = float(filt["a_eta"])
         extra["standing_correction_source"] = None if st_next is None else list(st_next)
         extra["standing_correction_change"] = _standing_change_record(st_next, st_amps0, n_absorbed, sig_filter)
         if res.converged:
@@ -1434,6 +1499,8 @@ def _run_series(fm, slices, cfg, settings=None, start_psi=None, initial_profiles
             extra["zeff_flag"] = "the series' Z_eff source fails its tests or is unverified at this slice"
         rec = _slice_record(fm, res, sl, sl.label, extra)
         rec["ramp_rule"] = RAMP_LATER_SLICES
+        rec.update(_eta_slice_record(eta_carry, filt, res.assembly if res.converged else None,
+                                     eta_next if res.converged else eta_carry, "filter fit"))
         rec["pressure_factor_carry"] = _pressure_factor_carry_record(press_rec, filt, res.assembly if res.converged
                                                                      else None)
         fitted_here = bool(res.converged and filt and filt.get("absorbed") and "s_press" in (filt.get("free") or ()))
@@ -1469,6 +1536,7 @@ def _run_series(fm, slices, cfg, settings=None, start_psi=None, initial_profiles
             continue
         carried = nxt["carried"]
         st_amps = st_next
+        eta_carry = eta_next
         if fitted_here and not s.pressure_factor_hold:
             j = list(filt["free"]).index("s_press")
             press_carry = dict(value=float(filt["theta"][j]), slice=k, time=float(t1))
@@ -1484,6 +1552,31 @@ def _run_series(fm, slices, cfg, settings=None, start_psi=None, initial_profiles
     out.update(status=status, n_solves=fm.n_solves - n_solves0, wall_s=round(time.perf_counter() - t_all, 2))
     _note_iterations(out, fm, its0)
     return out
+
+
+def _eta_slice_record(eta_interval, fit, asm, eta_carried, role):
+    """RECORD of the core conductivity correction at one slice (:data:`CORE_CONDUCTIVITY_SERIES_RULE`), as
+    ``{"core_conductivity_correction": ...}``, or an empty dict where the slice has none of it (no carried value, none
+    in its scored parameters, none in its fit): ``a_eta_interval`` the carried value the interval and the prediction
+    used (None at the first slice), the fit's value, 1-sigma and prior where the fit (``fit``: the first-slice fit's
+    or the filter fit's record; ``role`` names it) freed it, whether that fit was absorbed, the value of the scored
+    equilibrium's parameters, the value carried to the next interval, and the scored assembly's
+    ``conductivity_correction`` record."""
+    fit = fit if isinstance(fit, dict) else {}
+    a_scored = _eta_of((asm or {}).get("params") or {})
+    free = list(fit.get("free") or ())
+    if eta_interval is None and eta_carried is None and a_scored is None and "a_eta" not in free:
+        return {}
+    out = dict(rule=CORE_CONDUCTIVITY_SERIES_RULE, a_eta_interval=eta_interval, fitted=False, fit_role=role,
+               fit_value=None, fit_sigma=None, prior=None, absorbed=None, a_eta_scored=a_scored,
+               a_eta_carried=eta_carried, conductivity_correction=(asm or {}).get("conductivity_correction"))
+    if "a_eta" in free:
+        j = free.index("a_eta")
+        sg = (fit.get("sigma") or [None] * (j + 1))[j]
+        out.update(fitted=True, fit_value=float(fit["theta"][j]), fit_sigma=None if sg is None else float(sg),
+                   prior=(fit.get("prior") or {}).get("a_eta"),
+                   absorbed=bool(fit.get("absorbed", role == "first-slice fit")))
+    return dict(core_conductivity_correction=out)
 
 
 def _pressure_factor_held(s, fitrec, params0):
@@ -1875,6 +1968,8 @@ def _filter_absorb(fm, sl, cfg, s, state_fn, fr, pred, holder):
                 a_corr=[float(v) for v in _cm.full_params(fr.params)["a_corr"]],
                 correction_size=_correction_size(fr.params, cfg, s.filter_fit),
                 settings=fr.record.get("settings"))     # the settings this filter fit used (its own record)
+    if _eta_of(fr.params) is not None:
+        filt["a_eta"] = _eta_of(fr.params)
     if c is None or fr.status not in ACCEPTED_FIT_STATUSES:
         # not absorbed (stalled, max_iter, failed Jacobian or trials, failures): the slice stays at its evolved,
         # unfitted equilibrium and state

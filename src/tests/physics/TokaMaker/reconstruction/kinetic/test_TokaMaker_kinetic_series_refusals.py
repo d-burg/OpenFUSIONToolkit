@@ -1,11 +1,12 @@
 """Unit tests: what series mode refuses because it does not carry it yet.
 
-The single-slice options of the core model -- the core conductivity correction ``a_eta``, the core term ``a_core``,
-the corrected-state floor and its options (``floor_state``, ``floor_fraction``, ``floor_fraction_mixing``,
+The single-slice options of the core model -- the core term ``a_core``, the corrected-state floor and its options (``floor_state``, ``floor_fraction``, ``floor_fraction_mixing``,
 ``floor_mixing``, ``floor_edge``, ``floor_during_ramp``, ``core_radius``) and the staged start of the core term
 (``core_start``) -- are not carried by a series' carried state, its intervals or its filter fits.  A series refuses
 each of them loudly, before any solve, and every lower-level path that combines one of them with a supplied state (the
-time-dependent path) refuses the combination instead of applying it in part.  No test here runs a solve.
+time-dependent path) refuses the combination instead of applying it in part.  The core conductivity correction
+``a_eta`` is carried (``test_TokaMaker_kinetic_series_core_conductivity.py``): it is accepted here where it was refused.
+No test here runs a solve.
 """
 import dataclasses
 from types import SimpleNamespace
@@ -75,11 +76,16 @@ def test_series_refuses_a_staged_core_start(which, core_start):
 
 
 @pytest.mark.parametrize("which", ["initial_fit", "filter_fit"])
-@pytest.mark.parametrize("name", ["a_eta", "a_core"])
-def test_series_refuses_a_eta_and_a_core_in_a_free_set(which, name):
-    fs = _fit_with(name)
-    with pytest.raises(NotImplementedError, match=f"{which}.free names {name} .*refused: {NOT_CARRIED}"):
+def test_series_refuses_a_core_in_a_free_set(which):
+    fs = _fit_with("a_core")
+    with pytest.raises(NotImplementedError, match=f"{which}.free names a_core .*refused: {NOT_CARRIED}"):
         SE.SeriesSettings(**{which: fs})
+
+
+@pytest.mark.parametrize("which", ["initial_fit", "filter_fit"])
+def test_series_takes_the_core_conductivity_correction_in_a_free_set(which):
+    s = SE.SeriesSettings(**{which: _fit_with("a_eta")})
+    assert "a_eta" in getattr(s, which).free
 
 
 @pytest.mark.parametrize("which", ["initial_fit", "filter_fit"])
@@ -88,8 +94,9 @@ def test_series_refuses_fit_settings_changed_after_the_settings_were_built(monke
     refused before any solve."""
     fm, slices = _series_inputs(monkeypatch)
     s = SE.SeriesSettings()
-    object.__setattr__(s, which, dataclasses.replace(getattr(s, which), free=("a_corr", "s_press", "a_eta")))
-    with pytest.raises(NotImplementedError, match=f"{which}.free names a_eta"):
+    object.__setattr__(s, which, dataclasses.replace(getattr(s, which), free=("a_corr", "s_press", "a_core"),
+                                                     bound_handling="active_set"))
+    with pytest.raises(NotImplementedError, match=f"{which}.free names a_core"):
         SE.run_series(fm, slices, SD._cfg(), settings=s)
     assert fm.n_solves == 0
 
@@ -115,19 +122,19 @@ def test_series_default_model_settings_pass_the_check():
 
 # ============================================================== fit with a supplied state (a filter fit)
 def test_fit_with_a_supplied_state_refuses_what_a_series_does_not_carry():
-    """The filter fit's settings check (a fit with a supplied state) refuses a staged core start, a_eta / a_core in
-    the starting parameters or the free set, and the single-slice model options; each item says series mode does not
-    carry it yet."""
+    """The filter fit's settings check (a fit with a supplied state) refuses a staged core start, a_core in the
+    starting parameters or the free set, and the single-slice model options; each item says series mode does not
+    carry it yet.  a_eta in the starting parameters or the free set passes (it is carried)."""
     chk = FIT._check_supplied_state_settings
     chk(FIT.FitSettings(), {}, SD._cfg())          # the defaults pass
     for cs in ("staged", "staged_on_failure"):
-        with pytest.raises(ValueError, match=f"core_start='{cs}'.*{NOT_CARRIED}"):
+        with pytest.raises(ValueError, match=f"core_start other than 'cold'.*{NOT_CARRIED}.*core_start='{cs}'"):
             chk(_fit_with("a_eta", core_start=cs), {}, SD._cfg())
-    for name in ("a_eta", "a_core"):
-        with pytest.raises(ValueError, match=f"starting parameters {name} .*{NOT_CARRIED}"):
-            chk(FIT.FitSettings(), {name: 0.0}, SD._cfg())
-        with pytest.raises(ValueError, match=f"free parameters {name} .*{NOT_CARRIED}"):
-            chk(_fit_with(name), {}, SD._cfg())
+    with pytest.raises(ValueError, match=f"starting parameters a_core .*{NOT_CARRIED}"):
+        chk(FIT.FitSettings(), {"a_core": 0.0}, SD._cfg())
+    with pytest.raises(ValueError, match=f"free parameters a_core .*{NOT_CARRIED}"):
+        chk(_fit_with("a_core"), {}, SD._cfg())
+    chk(_fit_with("a_eta"), {"a_eta": 0.2}, SD._cfg())          # the core conductivity correction is carried
     for opts in MODEL_OPTIONS:
         with pytest.raises(ValueError, match=f"current-model settings {next(iter(opts))}=.*{NOT_CARRIED}"):
             chk(FIT.FitSettings(), {}, SD._cfg(**opts))
@@ -174,15 +181,26 @@ def _assemble_inputs():
     return lag, kin, src, CurrentState(st.rho_faces, st.psi.copy(), st.psi_boundary, 0.02)
 
 
-@pytest.mark.parametrize("name", ["a_eta", "a_core"])
-def test_assemble_with_a_supplied_state_refuses_a_eta_and_a_core(name):
-    """A supplied state never applies a_eta (it would change the outer layer's conductivity only) or a_core: present
-    in the parameters (0 included), the assembly is refused."""
+def test_assemble_with_a_supplied_state_refuses_a_core():
+    """A supplied state never applies a_core: present in the parameters (0 included), the assembly is refused."""
     lag, kin, src, carried = _assemble_inputs()
-    CM.assemble(lag, kin, src, {}, SD._cfg(), SD.IP0, state=carried)          # without them: the series path
+    CM.assemble(lag, kin, src, {}, SD._cfg(), SD.IP0, state=carried)          # without it: the series path
     for v in (0.0, 0.1):
-        with pytest.raises(ValueError, match=f"supplied state \\(time series\\) refuses {name} .*{NOT_CARRIED}"):
-            CM.assemble(lag, kin, src, {name: v}, SD._cfg(), SD.IP0, state=carried)
+        with pytest.raises(ValueError, match=f"supplied state \\(time series\\) refuses a_core .*{NOT_CARRIED}"):
+            CM.assemble(lag, kin, src, {"a_core": v}, SD._cfg(), SD.IP0, state=carried)
+
+
+def test_assemble_with_a_supplied_state_takes_the_core_conductivity_correction():
+    """A supplied state is assembled with the conductivity of the parameters' a_eta (the series advances it with the
+    same conductivity): a_eta = 0 is the assembly without it, bit for bit; another value changes the loop voltage and
+    is recorded."""
+    lag, kin, src, carried = _assemble_inputs()
+    base = CM.assemble(lag, kin, src, {}, SD._cfg(), SD.IP0, state=carried)
+    zero = CM.assemble(lag, kin, src, {"a_eta": 0.0}, SD._cfg(), SD.IP0, state=carried)
+    np.testing.assert_array_equal(base["jphi"], zero["jphi"])
+    assert base["v_loop"] == zero["v_loop"] and "conductivity_correction" not in base
+    corr = CM.assemble(lag, kin, src, {"a_eta": 0.2}, SD._cfg(), SD.IP0, state=carried)
+    assert corr["conductivity_correction"]["a_eta"] == 0.2 and corr["v_loop"] != base["v_loop"]
 
 
 @pytest.mark.parametrize("opts", MODEL_OPTIONS, ids=MODEL_IDS)

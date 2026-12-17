@@ -829,7 +829,9 @@ SUPPLIED_STATE_MODEL_DEFAULTS = (("floor_state", "model"), ("floor_fraction", 1.
                                  ("floor_fraction_mixing", "complete"), ("floor_mixing", "none"),
                                  ("floor_edge", "sharp"), ("floor_during_ramp", "apply"), ("core_radius", "fixed"))
 #: The parameters of a single-slice fit that a supplied state does not carry yet (refused when present, 0 included).
-SUPPLIED_STATE_REFUSED_PARAMETERS = (("a_eta", "the core conductivity correction"), ("a_core", "the core term"))
+#: The core conductivity correction ``a_eta`` is carried: a supplied state is advanced and assembled with the
+#: conductivity of the parameters' ``a_eta`` (:func:`conductivity_correction`; the time series' intervals use it too).
+SUPPLIED_STATE_REFUSED_PARAMETERS = (("a_core", "the core term"),)
 
 
 def supplied_state_settings_refused(cfg):

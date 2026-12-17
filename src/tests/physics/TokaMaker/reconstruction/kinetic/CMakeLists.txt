@@ -109,3 +109,4 @@ configure_file( test_TokaMaker_kinetic_series_standing_corrections.py ${CMAKE_CU
 configure_file( test_TokaMaker_kinetic_series_steady_response.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_series_integration_rules.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_series_refusals.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
+configure_file( test_TokaMaker_kinetic_series_core_conductivity.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )

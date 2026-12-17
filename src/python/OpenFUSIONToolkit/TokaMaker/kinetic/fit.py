@@ -81,7 +81,9 @@ Ramp-up term (:attr:`FitSettings.ramp_rule`, :data:`RAMP_RULES`): the current mo
 current ramp (:func:`.current_model.ramp_term`, rate ``s_ramp`` in 1/s).  The measured rate
 ``s_meas = (d|Ip|/dt) / I_ind`` is formed at the first center from :attr:`FitSettings.ramp_measure` (a front end
 supplies the measured d|Ip|/dt) and held for the whole reconstruction; the first center is then re-evaluated with the
-term on (:data:`RAMP_MEASURE_RULE`).  "held": ``s_ramp = s_meas``, no fitted parameter.  "auto" (the default,
+term on (:data:`RAMP_MEASURE_RULE`).  The rate given is that of the current's magnitude |Ip| (:data:`RAMP_RATE_SIGN`):
+positive while |Ip| rises, for either sign of Ip and of B_T (I_ind is formed in the frame of |Ip|, so nothing else in
+the rule depends on the signs); ``machines.d3d.fit_inputs.ip_ramp_measure`` differentiates |Ip|.  "held": ``s_ramp = s_meas``, no fitted parameter.  "auto" (the default,
 :data:`RAMP_AUTO_RULE`): s_meas is formed at the first center from the state already solved (no solve of its own);
 above :data:`RAMP_AUTO_MIN_RATE` the fit is the "held" fit, otherwise (falling, flat or slow current, or no measured
 rate) the "off" fit, bit for bit.  "off": no term.  The record carries ``ramp`` (the rule, s_meas, the inductive
@@ -347,6 +349,11 @@ PRESSURE_FACTOR_SIGMA = 0.10
 #: :data:`RAMP_AUTO_RULE`), "off" (no term) or "held" (the rate s_ramp held at the measured value s_meas; no new
 #: fitted parameter).
 RAMP_RULES = ("auto", "off", "held")
+#: What ``FitSettings.ramp_measure["dip_dt_A_per_s"]`` is (the caller's responsibility; the fit cannot tell a signed
+#: rate from the rate of the magnitude).
+RAMP_RATE_SIGN = ("d|Ip|/dt, the rate of change of the plasma current's magnitude: positive while |Ip| rises and "
+                  "negative while it falls, whatever the sign of Ip; for a negative Ip a signed dIp/dt has the "
+                  "opposite sign and is not this quantity")
 #: The rate above which the "auto" rule switches the term on [1/s] (a chosen threshold: 0.3/s).
 RAMP_AUTO_MIN_RATE = 0.3
 #: How the measured ramp rate is formed (recorded with the rule).
@@ -568,7 +575,8 @@ class FitSettings:
     # ramp-up term (current_model.ramp_term; RAMP_RULES): "auto" (default, RAMP_AUTO_RULE: the "held" fit above
     # RAMP_AUTO_MIN_RATE, else the "off" fit bit for bit), "off" (no term; the tree before the option, byte for byte)
     # or "held" (s_ramp = s_meas, no new fitted parameter; RAMP_MEASURE_RULE).  ramp_measure: the measured d|Ip|/dt at
-    # the slice, a dict with "dip_dt_A_per_s" (and optionally "t_s", "history" = {"t_s": [...], "ip_abs_A": [...]}
+    # the slice, a dict with "dip_dt_A_per_s" (the rate of |Ip|, positive while |Ip| rises for either sign of Ip:
+    # RAMP_RATE_SIGN; not a signed dIp/dt) (and optionally "t_s", "history" = {"t_s": [...], "ip_abs_A": [...]}
     # for the lagged rate's record, and "record", the trace and window); supplied by a front end (machines.d3d does,
     # from the EFIT run's measured Ip); under "auto" it may instead be {"unavailable": <reason>} (the front end found
     # no measured rate: the "off" fit, with the reason recorded).  The rule is always recorded in the settings, the
@@ -685,7 +693,7 @@ class FitSettings:
 
 def _ramp_dipdt(measure):
     """The measured d|Ip|/dt [A/s] of a :attr:`FitSettings.ramp_measure` (checked: a dict with a finite
-    ``dip_dt_A_per_s``)."""
+    ``dip_dt_A_per_s``; the rate of |Ip|, :data:`RAMP_RATE_SIGN`)."""
     if not isinstance(measure, dict) or "dip_dt_A_per_s" not in measure:
         raise ValueError("ramp_measure must be a dict with 'dip_dt_A_per_s' (the measured d|Ip|/dt [A/s])")
     v = measure["dip_dt_A_per_s"]

@@ -515,3 +515,38 @@ def test_series_profile_window_takes_measurement_times_with_a_result_only(tmp_pa
         del f[hits[0]]
     with pytest.raises(d3d.KineticOverrideRefused, match="no stored time on both"):
         d3d.fit_kinetic_series(path, profile_window=(2.50, 2.525), setup_only=True, **ins)
+
+
+def test_series_takes_the_model_options_and_records_them(tmp_path, device, monkeypatch):
+    '''model_options (public): the current-model settings reach the reconstruction's model settings and every slice's
+    set-up, and are recorded in the series record and in every slice's set-up record; without them the model settings
+    are those of the default call and nothing of them is recorded; a name outside MODEL_OPTION_NAMES, another type and
+    a floor_edge that contradicts the floor_edge argument are refused before any slice is assembled.'''
+    path = _fetch(tmp_path, device)
+    ins = kf.inputs(tmp_path)
+    cap = _fake_series(monkeypatch)
+    d3d.fit_kinetic_series(path, TIMES, out_dir=str(tmp_path / "d"), label="L", **ins)
+    base = cap["model_settings"]
+    opts = dict(q_floor=1.05, floor_state="corrected")
+    fs = d3d.fit_kinetic_series(path, TIMES, out_dir=str(tmp_path / "m"), label="L", model_options=opts, **ins)
+    got = cap["model_settings"]
+    assert got.q_floor == 1.05 and got.floor_state == "corrected"
+    assert dataclasses.replace(got, q_floor=base.q_floor, floor_state=base.floor_state) == base
+    assert fs.record["model_options"] == opts
+    assert json.load(open(fs.paths["series_record"]))["model_options"] == opts
+    for e in fs.slices:
+        assert e["setup"].record["model_options"] == opts and e["setup"].record["floor_options"] == opts
+    fs0 = d3d.fit_kinetic_series(path, TIMES, setup_only=True, **ins)
+    assert "model_options" not in fs0.record
+    assert all("model_options" not in e["setup"].record and "floor_options" not in e["setup"].record
+               for e in fs0.slices)
+    for kw, msg in ((dict(model_options=dict(pass_tol=1e-3)), "not taken here"),
+                    (dict(model_options=[("q_floor", 1.0)]), "a dict")):
+        with pytest.raises(d3d.KineticOverrideRefused, match=msg):
+            d3d.fit_kinetic_series(path, TIMES, setup_only=True, out_dir=str(tmp_path / "x"), **kw, **ins)
+        assert not os.path.exists(tmp_path / "x")
+        with pytest.raises(d3d.KineticOverrideRefused, match=msg):
+            d3d.fit_kinetic_slice(path, TIMES[0], setup_only=True, out_dir=str(tmp_path / "y"), **kw, **ins)
+    with pytest.raises(d3d.KineticOverrideRefused, match="contradicts"):
+        d3d.fit_kinetic_slice(path, TIMES[0], setup_only=True, floor_edge="smooth",
+                              model_options=dict(floor_edge="sharp"), **ins)

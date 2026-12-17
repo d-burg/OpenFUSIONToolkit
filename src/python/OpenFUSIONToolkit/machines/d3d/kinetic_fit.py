@@ -1911,7 +1911,7 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, export_mesh=None, beam_descrip
                       profile_tree=None, fast_ion_source="classical_slowing_down", out_dir=None, setup_only=False, on_refusal="raise",
                       write_gfile="converged", fit_settings=None, beam_time_axis=None, ida_lite_time_unit="ms",
                       label=None, oft_env=None, export_rescore=True, core_mode=False, floor_edge="sharp",
-                      core_options=None, **overrides):
+                      core_options=None, model_options=None, **overrides):
     '''Kinetic reconstruction of the slice ``t`` of a discharge file, with the stated defaults
     :data:`.kinetic_defaults.KINETIC_DEFAULTS` (any of them replaced by a keyword of the same name).
 
@@ -2015,6 +2015,11 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, export_mesh=None, beam_descrip
     @param floor_edge ``"sharp"`` (default): the q floor's conductivity cap with its corner.  ``"smooth"``: the
     NON-DEFAULT smooth edge (``kinetic.current_model.CurrentModelSettings.floor_edge``, ``kinetic.sawtooth`` eq. F3),
     applied to the model settings (with ``core_mode`` as well); recorded as ``record["floor_options"]``
+    @param model_options Current-model settings of the core treatment (:data:`MODEL_OPTION_NAMES`, fields of
+    ``kinetic.current_model.CurrentModelSettings``) as a dict, applied to the model settings (with ``core_mode`` as
+    well); None or empty: the defaults.  Recorded as given in ``record["model_options"]``, and the values other than
+    their defaults in ``record["floor_options"]``.  An unknown name, or a ``floor_edge`` that contradicts a
+    non-default ``floor_edge`` argument, is refused before anything is solved
     @param beam_time_axis Unit of the beam power nodes' time dimension (e.g. ``"ms"``; None: the stored unit, or
     when the file states none the module's :data:`.fetch.BEAM_TIME_UNIT`, recorded as stated by the module and taken
     only when the slice time lies inside the node's time range); a stated unit wins over the module's
@@ -2071,6 +2076,7 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, export_mesh=None, beam_descrip
             raise KineticInputMissing(f"{what}: {p!r} is not a file: pass {what}=<path> (required, no default)"
                                       + more_text)
     export_on = _check_export_mesh(export_mesh, mesh)
+    mopts = _model_options_arg(model_options, floor_edge)
     if not isinstance(export_rescore, (bool, np.bool_)):
         raise KineticOverrideRefused(f"export_rescore: {export_rescore!r}: True (the default) or False")
     if profile_source == "ida_lite":
@@ -2108,6 +2114,8 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, export_mesh=None, beam_descrip
                                                           sha256=_sha256(ida_lite)),
            "beam_description": None if beam_description is None else dict(path=os.path.abspath(str(beam_description)),
                                                                           sha256=_sha256(beam_description))}
+    if mopts:
+        rec["model_options"] = dict(mopts)
     if bd_case is not None and beam_description is not None:
         frec = _recorded_beam_description(discharge_file)
         rec["beam_description"].update(
@@ -2136,7 +2144,7 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, export_mesh=None, beam_descrip
                        fit_settings, beam_time_axis, ida_lite_time_unit, label, out_dir, write_gfile, paths,
                        profile_source, profile_tree, fast_ion_source, export_mesh if export_on else None, oft_env,
                        bool(export_rescore), _core_mode_arg(core_mode, core_options, floor_edge),
-                       dict(floor_edge=floor_edge))
+                       dict(mopts, floor_edge=mopts.get("floor_edge", floor_edge)))
             return finish(**out)
     except ValueError as exc:
         rec["refusal"] = {"class": type(exc).__name__, "message": str(exc), "stage": stage[0]}
@@ -2151,6 +2159,30 @@ def fit_kinetic_slice(discharge_file, t, *, mesh, export_mesh=None, beam_descrip
         if "record" in paths:
             finish("exception")
         raise
+
+
+#: The current-model settings the front ends take as ``model_options`` (``fit_kinetic_slice``, ``fit_kinetic_series``):
+#: the core treatment and the options of its q floor (fields of ``kinetic.current_model.CurrentModelSettings``).
+MODEL_OPTION_NAMES = ("core_relaxation", "q_floor", "floor_mixing", "floor_edge", "floor_fraction",
+                      "floor_fraction_mixing", "floor_state", "floor_during_ramp", "core_radius")
+
+
+def _model_options_arg(model_options, floor_edge):
+    """The front end's ``model_options`` checked: a dict of :data:`MODEL_OPTION_NAMES` (None: empty).  Refuses
+    (``KineticOverrideRefused``) another type, an unknown name, and a ``floor_edge`` that contradicts a non-default
+    ``floor_edge`` argument.  The values themselves are checked by ``CurrentModelSettings`` when it is made."""
+    if model_options is None:
+        return {}
+    if not isinstance(model_options, dict):
+        raise KineticOverrideRefused(f"model_options: a dict of {MODEL_OPTION_NAMES}, not "
+                                     f"{type(model_options).__name__}")
+    bad = sorted(set(model_options) - set(MODEL_OPTION_NAMES))
+    if bad:
+        raise KineticOverrideRefused(f"model_options: {bad} are not taken here (names: {MODEL_OPTION_NAMES})")
+    if floor_edge != "sharp" and model_options.get("floor_edge", floor_edge) != floor_edge:
+        raise KineticOverrideRefused(f"floor_edge {floor_edge!r} contradicts model_options floor_edge "
+                                     f"{model_options['floor_edge']!r}")
+    return dict(model_options)
 
 
 def _core_mode_arg(core_mode, core_options, floor_edge):
@@ -2706,7 +2738,7 @@ def fit_kinetic_series(discharge_file, times=None, *, mesh, export_mesh=None, be
                        profile_source="ida_lite", profile_tree=None, fast_ion_source="classical_slowing_down",
                        out_dir=None, setup_only=False, write_gfile="converged", fit_settings=None,
                        series_settings=None, beam_time_axis=None, ida_lite_time_unit="ms", label=None, oft_env=None,
-                       input_times=None, callback=None, profile_window=None, **overrides):
+                       input_times=None, callback=None, profile_window=None, model_options=None, **overrides):
     '''Time series of kinetic reconstructions over the slices ``times`` of a discharge file
     (:func:`OpenFUSIONToolkit.TokaMaker.kinetic.series.run_series` through the front end's ``mode='series'``), with
     the same stated defaults :data:`.kinetic_defaults.KINETIC_DEFAULTS` as :func:`fit_kinetic_slice`.
@@ -2754,6 +2786,10 @@ def fit_kinetic_series(discharge_file, times=None, *, mesh, export_mesh=None, be
     with ``fit_settings`` as the first-slice fit's settings).  Refused together with ``fit_settings``: the first-slice
     fit's settings are then ``series_settings.initial_fit``
     @param callback Called with each slice's series record after the slice
+    @param model_options The current-model settings of every slice, as :func:`fit_kinetic_slice` takes them (a dict of
+    :data:`MODEL_OPTION_NAMES`; None: the defaults); recorded in the series record (``model_options``) and in every
+    slice's set-up record.  A setting a series does not carry is refused by the series before any solve
+    (:func:`OpenFUSIONToolkit.TokaMaker.kinetic.series.check_series_model_settings`)
     @param out_dir Directory of the series: one directory per slice ``t<ms of the series time, 5 digits>`` (None:
     nothing is kept)
     Every other argument and the overrides (keys of KINETIC_DEFAULTS) as :func:`fit_kinetic_slice`, applied to every
@@ -2781,6 +2817,7 @@ def fit_kinetic_series(discharge_file, times=None, *, mesh, export_mesh=None, be
     input_times = list(times) if input_times is None else [float(t) for t in input_times]
     if len(input_times) != len(times):
         raise KineticOverrideRefused(f"input_times: {len(input_times)} times for {len(times)} slices")
+    mopts = _model_options_arg(model_options, "sharp")
     if series_settings is None:
         from OpenFUSIONToolkit.TokaMaker.kinetic.fit import FitSettings
         series_settings = kinetic_series.SeriesSettings(initial_fit=fit_settings if fit_settings is not None
@@ -2808,7 +2845,8 @@ def fit_kinetic_series(discharge_file, times=None, *, mesh, export_mesh=None, be
         return _run_series(discharge_file, case, times, input_times, root, out_dir is not None, vals, fe_rec, dict(
             mesh=mesh, export_mesh=export_mesh, beam_description=beam_description, ida_lite=ida_lite,
             profile_source=profile_source, profile_tree=profile_tree, fast_ion_source=fast_ion_source,
-            fit_settings=fit_settings, beam_time_axis=beam_time_axis, ida_lite_time_unit=ida_lite_time_unit),
+            fit_settings=fit_settings, beam_time_axis=beam_time_axis, ida_lite_time_unit=ida_lite_time_unit,
+            **({"model_options": mopts} if mopts else {})),
             overrides, setup_only, write_gfile, series_settings, label, oft_env, callback, window_rec=window_rec)
 
 
@@ -2828,6 +2866,8 @@ def _run_series(discharge_file, case, times, input_times, root, keep, K, fe_rec,
            "slices": []}
     if window_rec is not None:
         rec["profile_window"] = window_rec
+    if kw.get("model_options"):
+        rec["model_options"] = dict(kw["model_options"])
     paths = {"series_record": os.path.join(root, "series_record.json")} if keep else {}
 
     def finish(status, **more):

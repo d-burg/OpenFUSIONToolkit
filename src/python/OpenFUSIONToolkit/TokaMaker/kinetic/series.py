@@ -136,6 +136,12 @@ and ``start_label``): any other status refuses the series with the reason
 (``status="refused_initial_fit_not_converged"``), unless ``initial_fit_nonconverged="proceed_labeled"``
 was set, in which case the series starts from that fit's center and the start is labeled in the result
 (``initial_fit_nonconverged_start``) and in the first slice's fit record (``start_label``).
+First-slice retry (:data:`FIRST_SLICE_RETRY_RULE`, an option; default off): with
+``initial_fit.core_start="staged_on_failure"`` (:data:`.fit.CORE_START_ON_FAILURE_RULE`; it needs the correction term
+``a_eta`` free) a first-slice fit that does not converge is rerun once with the staged start, and the series is
+refused if the rerun does not converge either; recorded as ``initial_fit_retry``.  It is refused together with
+``initial_fit_nonconverged="proceed_labeled"``.  Filter fits keep their own rule (a fit that is not converged is not
+absorbed); a staged start of a filter fit, and ``core_start="staged"`` of the first-slice fit, are refused.
 
 Fit interaction: (i) default -- the initial state is fitted once; later slices are evolved and
 SCORED with no fitting (a prediction test); (ii) ``filter=True`` -- at every later slice the standing current
@@ -283,6 +289,11 @@ CORE_CONDUCTIVITY_SERIES_RULE = (
     "single-slice prior, starting from the carried value, with no link between slices; the value of the most recent "
     "fitted slice is carried in the prediction's parameters and sets the conductivity at both ends of the next "
     "interval and of every steady state the series makes")
+#: The first-slice retry (module docstring): ``SeriesSettings.initial_fit.core_start="staged_on_failure"``.
+FIRST_SLICE_RETRY_RULE = (
+    "with initial_fit.core_start 'staged_on_failure' a first-slice fit that is not converged is rerun once with the "
+    "staged start (fit.CORE_START_ON_FAILURE_RULE); the series starts from the rerun if it is converged and is refused "
+    "otherwise; filter fits keep the series' own rule")
 #: What a series does when its first-slice fit (:data:`FIT_START_MODES`) did not end ``"converged"``.
 INITIAL_FIT_POLICIES = ("refuse", "proceed_labeled")
 #: The plasma-current convention of a series (module docstring, "Plasma current in a series"; recorded).
@@ -387,12 +398,16 @@ def check_series_settings(s):
             raise ValueError("filter_times is empty (give None to fit at every slice)")
     initial_fit = _fit.FitSettings() if s.initial_fit is None else s.initial_fit
     for name, fs in (("initial_fit", initial_fit), ("filter_fit", s.filter_fit)):
-        if fs.core_start != "cold":
+        if fs.core_start != "cold" and not (name == "initial_fit" and fs.core_start == "staged_on_failure"):
             raise NotImplementedError(f"{name}.core_start={fs.core_start!r} is refused (the staged start of the core "
                                       f"term): " + SERIES_NOT_CARRIED)
         bad = _cm.supplied_state_parameters_refused(fs.free)
         if bad:
             raise NotImplementedError(f"{name}.free names " + ", ".join(bad) + ", refused: " + SERIES_NOT_CARRIED)
+    if initial_fit.core_start == "staged_on_failure" and s.initial_fit_nonconverged != "refuse":
+        raise ValueError("initial_fit.core_start='staged_on_failure' (the first-slice retry) refuses the series when "
+                         "the rerun is not converged either: it cannot be combined with initial_fit_nonconverged="
+                         f"{s.initial_fit_nonconverged!r}")
     if initial_fit.ramp_rule == "held":
         raise NotImplementedError("initial_fit.ramp_rule='held': " + RAMP_FIRST_SLICE_REFUSAL)
     if s.filter_fit.ramp_rule == "held":
@@ -421,7 +436,9 @@ class SeriesSettings:
     initial_profile: Optional[Any] = None                # (rho_tor_norm, <J.B> [A T/m^2]) for "from_profile"
     initial_profile_domain_fraction: Optional[float] = None   # scale it to carry f Ip inside the domain edge
     initial_profile_domain_fraction_tolerance: float = 0.0    # f may exceed 1 by up to this (excess recorded)
-    initial_fit: Optional[_fit.FitSettings] = None       # None: FitSettings() (the single-slice defaults)
+    initial_fit: Optional[_fit.FitSettings] = None       # None: FitSettings() (the single-slice defaults); its
+    #                                                      core_start "staged_on_failure" is the first-slice retry
+    #                                                      (FIRST_SLICE_RETRY_RULE)
     initial_fit_nonconverged: str = "refuse"             # INITIAL_FIT_POLICIES
     filter: bool = True                                  # default: a filter fit at every slice
     # default: the single-slice free set and priors (s_press fitted at every filtered slice), the moving anchor target
@@ -1158,6 +1175,13 @@ def _run_series(fm, slices, cfg, settings=None, start_psi=None, initial_profiles
         fr = _fit.reconstruct(fm, sl0.kinetics, sl0.sources, cfg0, fit0, params0=p_relaxed,
                               initial_profiles=initial_profiles, label=f"{sl0.label}:{mode}", **_speed_kw(speed))
         anchor_moves0 = int((fr.record.get("anchor_follow") or {}).get("n_moves_kept") or 0)
+        retry0 = None
+        if fit0.core_start == "staged_on_failure":
+            # the first-slice retry (FIRST_SLICE_RETRY_RULE): the library's record of whether the fit was rerun
+            on_f = (fr.record.get("core_start") or {}).get("on_failure") or {}
+            retry0 = dict(rule=FIRST_SLICE_RETRY_RULE, rerun=on_f.get("rerun"), direct=on_f.get("direct"),
+                          status=fr.status)
+            out["initial_fit_retry"] = retry0
         if fr.record.get("center") is None:
             c0 = fr.record.get("center0") or {}
             its = fr.record.get("iterations", [])
@@ -1208,6 +1232,11 @@ def _run_series(fm, slices, cfg, settings=None, start_psi=None, initial_profiles
             if s.initial_fit_nonconverged == "refuse":
                 msg = (f"first-slice fit ended '{fr.status}', not converged: the series is not started from it "
                        "(set initial_fit_nonconverged='proceed_labeled' to start from its center, labeled)")
+                if retry0 is not None:
+                    msg = (f"first-slice fit not converged after the first-slice retry (core_start "
+                           f"'staged_on_failure'): the direct fit ended '{(retry0.get('direct') or {}).get('status')}'"
+                           + (f", its staged rerun '{fr.status}'" if retry0.get("rerun") else "")
+                           + ": the series is refused")
                 out["slices"].append(dict(label=sl0.label, time=sl0.time, status="initial_fit_not_converged",
                                           fit_status=fr.status, stopping_summary=fr.record.get("stopping_summary"),
                                           n_solves=fm.n_solves - n0, reason=msg))
@@ -1229,6 +1258,8 @@ def _run_series(fm, slices, cfg, settings=None, start_psi=None, initial_profiles
                       settings=fr.record.get("settings"))     # the settings the fit used (its own record)
         if _eta_of(fr.params) is not None:
             fitrec["a_eta"] = _eta_of(fr.params)
+        if retry0 is not None:
+            fitrec["retry"] = retry0
         cce0 = fr.record.get("correction_core_effect")
         branch0 = fr.record.get("floor_branch_record")
         params0 = fr.params

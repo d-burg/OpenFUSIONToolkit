@@ -67,9 +67,11 @@ def test_the_table_of_refused_settings_holds_the_settings_defaults():
 
 
 # ============================================================== series driver
-@pytest.mark.parametrize("which", ["initial_fit", "filter_fit"])
-@pytest.mark.parametrize("core_start", ["staged", "staged_on_failure"])
+@pytest.mark.parametrize("which,core_start", [("initial_fit", "staged"), ("filter_fit", "staged"),
+                                               ("filter_fit", "staged_on_failure")])
 def test_series_refuses_a_staged_core_start(which, core_start):
+    """Refused: every staged start of a filter fit, and the unconditional staged start of the first-slice fit (its
+    "staged_on_failure" is the first-slice retry, test_TokaMaker_kinetic_series_first_slice_retry.py)."""
     fs = _fit_with("a_eta", core_start=core_start)
     with pytest.raises(NotImplementedError, match=f"{which}.core_start='{core_start}' is refused.*{NOT_CARRIED}"):
         SE.SeriesSettings(**{which: fs})

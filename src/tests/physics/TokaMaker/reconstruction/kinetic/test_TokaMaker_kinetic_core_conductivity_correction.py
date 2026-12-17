@@ -140,3 +140,15 @@ def test_refusals_and_problem_setup():
         CM.conductivity_correction(lag, _cfg(), np.nan)
     with pytest.raises(CM.ModelFailure, match="a_eta"):
         CM.conductivity_correction(lag, _cfg(), True)
+
+
+@pytest.mark.parametrize("bad", [True, False, np.bool_(True), "0.5", b"0.5"])
+def test_non_numeric_amplitude_refused_through_the_assembly(bad):
+    """The type check holds on the assembly path too (the parameters are converted before the correction sees them):
+    a bool, a string or bytes is refused, not read as a number."""
+    with pytest.raises(CM.ModelFailure, match="must be a finite number"):
+        CM.full_params(dict(a_eta=bad))
+    with pytest.raises(CM.ModelFailure, match="must be a finite number"):
+        _asm(dict(a_eta=bad), floor_state="corrected")
+    assert CM.full_params(dict(a_eta=np.float64(0.25)))["a_eta"] == 0.25
+    assert CM.full_params(dict(a_eta=None))["a_eta"] == 0.0

@@ -758,6 +758,9 @@ def full_params(params):
         p["s_ramp"] = float(p["s_ramp"] if p["s_ramp"] is not None else 0.0)
     # the OPTIONAL core conductivity correction's amplitude (conductivity_correction): present only when given
     if "a_eta" in p:
+        if isinstance(p["a_eta"], (bool, np.bool_, str, bytes)):
+            raise ModelFailure(f"the conductivity correction's amplitude a_eta must be a finite number, got "
+                               f"{p['a_eta']!r}")
         p["a_eta"] = float(p["a_eta"] if p["a_eta"] is not None else 0.0)
     return p
 

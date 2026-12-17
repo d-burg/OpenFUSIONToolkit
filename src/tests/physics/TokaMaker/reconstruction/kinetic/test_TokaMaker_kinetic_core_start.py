@@ -181,3 +181,64 @@ def test_staged_term_absent_in_the_base_stage_and_freed_from_0(monkeypatch, term
     assert rule == FIT.core_start_rule(term) and f"{term} free from 0" in rule
     assert ("a_core" in rule) == (term == "a_core")
     assert FIT.core_start_rule("a_core") == FIT.CORE_START_RULE
+
+
+# ---------------------------------------------------------------- core_start "staged_on_failure" (the retry)
+def _fit_on(monkeypatch, start, **kw):
+    """One fit on a fresh mocked linear forward model; returns (result, forward model, consistent-solve count)."""
+    kin, src = U._kin()
+    fm = U.FakeFM()
+    calls = U._install(monkeypatch, fm)
+    st = U._fs(free=U.SAW_FREE + ("a_core",), core_bounds="two_sided", core_start=start, **kw)
+    out = FIT.reconstruct(fm, kin, src, CM.CurrentModelSettings(r0=1.0), st, params0=dict(s_bs=0.5))
+    return out, fm, calls["consistent"]
+
+
+def _same_fit(a, b):
+    assert a.status == b.status and a.params == b.params and a.free == b.free
+    assert a.theta.tolist() == b.theta.tolist() and repr(a.sigma) == repr(b.sigma) and repr(a.chi2) == repr(b.chi2)
+    for key in ("iterations", "stopping_summary", "final_stopping_tests", "final_jacobian", "n_solves"):
+        assert repr(a.record.get(key)) == repr(b.record.get(key)), key
+
+
+def test_staged_on_failure_setting():
+    st = FIT.FitSettings(free=FREE_CORE, core_bounds="two_sided", core_start="staged_on_failure")
+    assert st.as_dict()["core_start"] == "staged_on_failure" and FIT.FitSettings().core_start == "cold"
+    with pytest.raises(ValueError, match="needs a_core or a_eta"):
+        FIT.FitSettings(core_start="staged_on_failure")
+
+
+def test_staged_on_failure_converged_direct_fit_is_the_cold_fit(monkeypatch):
+    """A converged direct fit is returned: the cold fit, number for number, and no second fit is made."""
+    cold, fm_c, n_c = _fit_on(monkeypatch, "cold")
+    on, fm_o, n_o = _fit_on(monkeypatch, "staged_on_failure")
+    assert cold.status in FIT.CONVERGED_STATUSES
+    _same_fit(on, cold)
+    assert n_o == n_c and fm_o.n_solves == fm_c.n_solves
+    assert "core_start" not in cold.record
+    cs = on.record["core_start"]
+    assert cs["start"] == "staged_on_failure" and cs["on_failure"]["rerun"] is False
+    d = cs["on_failure"]["direct"]
+    assert d["status"] == cold.status and d["objective"] == cold.chi2["objective"] and d["n_solves"] == fm_c.n_solves
+    assert on.record["settings"]["core_start"] == "staged_on_failure"
+
+
+def test_staged_on_failure_not_converged_returns_the_staged_fit(monkeypatch):
+    """A direct fit that does not converge (here: max_iter) is followed by the staged start, from the same start; the
+    returned fit is the staged fit called directly, number for number, whatever its status; the record states the
+    direct fit."""
+    cold, fm_c, _ = _fit_on(monkeypatch, "cold", max_iter=1)
+    assert cold.status not in FIT.CONVERGED_STATUSES
+    staged, fm_s, n_s = _fit_on(monkeypatch, "staged", max_iter=1)
+    on, fm_o, n_o = _fit_on(monkeypatch, "staged_on_failure", max_iter=1)
+    _same_fit(on, staged)
+    assert fm_o.n_solves == fm_c.n_solves + fm_s.n_solves
+    cs, cs_s = on.record["core_start"], staged.record["core_start"]
+    assert {k: v for k, v in cs.items() if k not in ("on_failure", "wall_s_total", "base", "final")} == \
+        {k: v for k, v in cs_s.items() if k not in ("wall_s_total", "base", "final")}
+    for k in ("base", "final"):
+        assert {a: b for a, b in cs[k].items() if a != "wall_s"} == {a: b for a, b in cs_s[k].items() if a != "wall_s"}
+    of = cs["on_failure"]
+    assert of["rerun"] is True and of["rule"] == FIT.CORE_START_ON_FAILURE_RULE
+    assert of["direct"]["status"] == cold.status and of["direct"]["objective"] == cold.chi2["objective"]
+    assert of["direct"]["n_solves"] == fm_c.n_solves and of["n_solves_total"] == fm_o.n_solves

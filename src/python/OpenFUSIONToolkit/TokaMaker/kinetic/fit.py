@@ -394,7 +394,14 @@ CORE_TERM_BOUNDS = (0.0, 0.20)
 CORE_BOUNDS = ("positive", "two_sided")
 #: How a fit with the core term free starts (:attr:`FitSettings.core_start`): ``"cold"`` (default; the fit as before
 #: the option) or ``"staged"`` (:data:`CORE_START_RULE`).
-CORE_STARTS = ("cold", "staged")
+CORE_STARTS = ("cold", "staged", "staged_on_failure")
+#: The rule of ``core_start="staged_on_failure"`` (recorded with the fit, ``record["core_start"]["on_failure"]``).
+CORE_START_ON_FAILURE_RULE = (
+    "the fit runs as with core_start 'cold' (the direct fit); if and only if its status is not a converged status "
+    "(converged, converged_within_noise), the fit is run once more, from the same starting state, parameters and "
+    "anchor target, with core_start 'staged', and that rerun is returned whatever its status; the choice reads the "
+    "direct fit's status only (no comparison of objectives).  The direct fit's status, objective and solves are "
+    "recorded")
 #: The rule of ``core_start="staged"`` for a staged term (:func:`core_start_rule`; ``{term}`` the term, ``{absent}``
 #: what the base stage leaves out).
 CORE_START_RULE_TEMPLATE = (
@@ -540,8 +547,9 @@ class FitSettings:
     # bounds of the OPTIONAL core term a_core (CORE_BOUNDS, module docstring): "positive" (CORE_TERM_BOUNDS; needs
     # bound_handling "active_set") or "two_sided" (no bounds, the prior alone); left out of as_dict when "positive"
     core_bounds: str = "positive"
-    # start of a fit with a_core free (CORE_STARTS): "cold" (default) or "staged" (CORE_START_RULE); left out of
-    # as_dict when "cold"
+    # start of a fit with a staged core term free (CORE_STARTS): "cold" (default), "staged" (core_start_rule) or
+    # "staged_on_failure" (CORE_START_ON_FAILURE_RULE: the cold fit, rerun once staged only when it does not
+    # converge); left out of as_dict when "cold"
     core_start: str = "cold"
     # Moving anchor target (:func:`reconstruct`, "anchor_follow"), ON by default:
     anchor_follow: bool = True           # True (default): after the fit, move the anchor target toward the solved boundary and
@@ -631,8 +639,8 @@ class FitSettings:
                              "free only with bound_handling='active_set' (or core_bounds='two_sided')")
         if self.core_start not in CORE_STARTS:
             raise ValueError(f"core_start must be one of {CORE_STARTS}")
-        if self.core_start == "staged" and not set(STAGED_TERMS) & set(self.free):
-            raise ValueError("core_start 'staged' stages a core term: it needs a_core or a_eta in free")
+        if self.core_start != "cold" and not set(STAGED_TERMS) & set(self.free):
+            raise ValueError(f"core_start {self.core_start!r} stages a core term: it needs a_core or a_eta in free")
         if "a_eta" in tuple(self.free) and "a_core" in tuple(self.free):
             raise ValueError("a_eta and a_core both adjust core current: choose one")
         if not isinstance(self.anchor_follow, bool):
@@ -1988,12 +1996,49 @@ def _reconstruct_entry(fm, kin, src, cfg, settings, params0, start, initial_prof
             return _follow_anchor(fm, kin, src, cfg, base, s, p0, s0, prof, lab, speed, carry=carry)
     if st.core_start == "staged":
         fr = _staged_core_start(fm, chain, st, params0, start, initial_profiles, label)
+    elif st.core_start == "staged_on_failure":
+        fr = _staged_on_failure(fm, chain, settings, st, params0, start, initial_profiles, label)
     else:
         fr = chain(settings, st, params0, start, initial_profiles, label)
     if drop is not None and isinstance(getattr(fr, "record", None), dict):
         fr.record["anchor_xpoint_drop"] = drop
     if isinstance(getattr(fr, "record", None), dict):
         fr.record["flags"] = fit_flags(fr.record, st)
+    return fr
+
+
+def _staged_on_failure(fm, chain, given, st, params0, start, initial_profiles, label):
+    """``FitSettings.core_start = "staged_on_failure"`` (:data:`CORE_START_ON_FAILURE_RULE`): the direct fit, and only
+    when its status is not converged, the staged start (:func:`_staged_core_start`) from the state, probe correction and
+    anchor target the direct fit started from.  The returned fit's ``record["core_start"]["on_failure"]`` states
+    whether the rerun happened and the direct fit's status, objective, chi^2 terms, solves and wall time."""
+    t0, n0 = time.perf_counter(), fm.n_solves
+    snap0 = fm.snapshot()
+    pc0 = np.array(getattr(fm, "probe_correction", np.zeros(0)), float)
+    target0 = fm.anchor_target() if callable(getattr(fm, "anchor_target", None)) else None
+    fr_d = chain(given, st, params0, start, initial_profiles, label)
+    rd = fr_d.record if isinstance(getattr(fr_d, "record", None), dict) else {}
+    ch = getattr(fr_d, "chi2", None) or rd.get("chi2") or {}
+    direct = dict(status=fr_d.status, objective=ch.get("objective"), data=ch.get("data"), prior=ch.get("prior"),
+                  n_solves=fm.n_solves - n0, wall_s=round(time.perf_counter() - t0, 2),
+                  moves_kept=(rd.get("anchor_follow") or {}).get("n_moves_kept"))
+    rerun = fr_d.status not in CONVERGED_STATUSES
+    if not rerun:
+        fr = fr_d
+    else:
+        # the staged start from where the direct fit started: its state, probe correction and anchor target
+        fm.restore(snap0)
+        if hasattr(fm, "probe_correction"):
+            fm.probe_correction = pc0.copy()
+        if target0 is not None:
+            fm.set_anchor_target(target0)
+        fr = _staged_core_start(fm, chain, st, params0, start, initial_profiles, label)
+    if isinstance(getattr(fr, "record", None), dict):
+        cs = fr.record.get("core_start") if rerun else None
+        fr.record["core_start"] = dict(cs or dict(start="staged_on_failure"),
+                                       on_failure=dict(rule=CORE_START_ON_FAILURE_RULE, rerun=rerun, direct=direct,
+                                                       n_solves_total=fm.n_solves - n0,
+                                                       wall_s_total=round(time.perf_counter() - t0, 2)))
     return fr
 
 

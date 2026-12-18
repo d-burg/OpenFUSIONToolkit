@@ -2136,6 +2136,18 @@ def _filter_slice(fm, sl, cfg, s, p_pred, state_fn, holder, res, ip1, speed=None
     return _filter_absorb(fm, sl, cfg, s, state_fn, fr, pred, holder)
 
 
+#: The entries of a filter fit's record that are the fit's own fitted values and chi^2 terms (a record of a fit that
+#: is not absorbed names those it holds in ``filter["not_carried"]``).
+FILTER_NOT_CARRIED_ENTRIES = ("free", "theta", "sigma", "covariance", "a_corr", "a_eta", "correction_size", "chi2",
+                              "flux_offset", "ip_fit")
+#: The rule recorded with a filter fit that is not absorbed (``filter["not_carried"]["rule"]``).
+FILTER_NOT_CARRIED_RULE = (
+    "the filter fit is not absorbed: the fitted parameters and chi^2 terms named in 'entries' are those of the fit's "
+    "own last center and are NOT carried; the slice's scored equilibrium, its chi^2 and the state carried on are the "
+    "evolved, unfitted prediction's, and the standing corrections, the core conductivity correction, the Ip offset "
+    "and the pressure factor stay those of the most recent fitted slice")
+
+
 def _filter_absorb(fm, sl, cfg, s, state_fn, fr, pred, holder):
     """The filter fit ``fr`` of a slice absorbed (or not) from the prediction ``pred`` (:func:`_filter_slice`), with
     ``holder`` as the fit's last solve left it."""
@@ -2163,6 +2175,8 @@ def _filter_absorb(fm, sl, cfg, s, state_fn, fr, pred, holder):
         holder.update(pred["holder"])
         filt["note"] = (f"filter fit not converged ({fr.status}): its corrections are not absorbed; the evolved, "
                         "unfitted equilibrium is scored and its state carried")
+        filt["not_carried"] = dict(entries=[k for k in FILTER_NOT_CARRIED_ENTRIES if k in filt],
+                                   rule=FILTER_NOT_CARRIED_RULE)
         return filt, pred["res"]
     res = c["res"]
     fm.restore(c["snap"])

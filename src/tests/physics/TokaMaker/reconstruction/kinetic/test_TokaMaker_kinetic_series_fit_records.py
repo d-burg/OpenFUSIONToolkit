@@ -13,6 +13,8 @@ correction term, a filter fit at every later slice).
 * Per-step axis q: every interval records, per diffusion step, the axis q of the plain steady state the floor's region
   rule saw (in step order with the per-step act and edge) and the one at the end time; their smallest distance from
   the floor is the one already recorded; the series record is otherwise unchanged.
+* A filter fit that is not absorbed names its fitted values and chi^2 terms as not carried (``filter["not_carried"]``);
+  an absorbed one does not; the series record is otherwise unchanged.
 """
 import numpy as np
 import pytest
@@ -107,3 +109,28 @@ def test_every_step_records_the_steady_axis_q_the_region_rule_saw(monkeypatch):
     ref, _, _ = CF._series(monkeypatch, cfg, CF.ST.IP_LOW_Q, CF.ETA, n=2, ips=[CF.ST.IP_LOW_Q, SD.IP0])
     assert not any(k in ref["slices"][1]["core"] for k in NEW_STEP_KEYS)
     assert repr(_without(out, set(NEW_STEP_KEYS))) == repr(_without(ref, set()))
+
+
+# ============================================================== a filter fit that is not absorbed
+def test_a_filter_fit_that_is_not_absorbed_names_its_values_as_not_carried(monkeypatch):
+    out = _series(monkeypatch, NOT_ABSORBED)
+    for rec in out["slices"][1:]:
+        f = rec["filter"]
+        assert f["absorbed"] is False and f["not_carried"]["rule"] == SE.FILTER_NOT_CARRIED_RULE
+        assert f["not_carried"]["entries"] == ["free", "theta", "sigma", "covariance", "a_corr", "a_eta",
+                                               "correction_size", "chi2", "flux_offset", "ip_fit"]
+        # what the rule says: the standing corrections and the correction term stay the first-slice fit's
+        assert rec["standing_correction_source"] == list(CF.AMPS)
+        assert rec["core_conductivity_correction"]["a_eta_carried"] == CF.ETA
+    assert all("not_carried" not in r["filter"] for r in _series(monkeypatch, "converged")["slices"][1:])
+    # nothing else in the record changes: the filter record without the new entry
+    base = SE._filter_absorb
+
+    def absorb(*a, **k):
+        filt, res = base(*a, **k)
+        filt.pop("not_carried", None)
+        return filt, res
+
+    monkeypatch.setattr(SE, "_filter_absorb", absorb)
+    ref = _series(monkeypatch, NOT_ABSORBED)
+    assert repr(_without(out, {"not_carried"})) == repr(_without(ref, set()))

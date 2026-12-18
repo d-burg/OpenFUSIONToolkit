@@ -61,11 +61,12 @@ class KfileHost(FakeLoginHost):
     k-file of each time named in the command, with the constants of a synthetic k-file (with EFIT's own MSE E_r
     switch on in the edited snap namelist: the k-file of :func:`efit_er_kfile_text`), unless the snap namelist
     holds a line of ``rejected`` (then nothing is written, the log says so, and the command fails with code 3, as
-    the composed command does); ``rm -rf`` removes the directory.'''
+    the composed command does); ``rm -rf`` removes the directory.  ``tgamma_sign``: the switch-on k-file's angles
+    (corrected and uncorrected) times this sign (the k-file of the mirror image of a discharge).'''
 
-    def __init__(self, mds, rejected=None, **kw):
+    def __init__(self, mds, rejected=None, tgamma_sign=1.0, **kw):
         super().__init__(mds, **kw)
-        self.rejected, self.generated = rejected, []
+        self.rejected, self.generated, self.tgamma_sign = rejected, [], tgamma_sign
 
     def __call__(self, argv, timeout, stdout=None):
         import contextlib
@@ -125,8 +126,11 @@ class KfileHost(FakeLoginHost):
                                        f"namelist: {self.rejected}".encode())
                     in1 = base._in1(ITIME=[float(t0)], ISHOT=[float(shot)])
                     on = " mse_usecer = 1" in snap.splitlines()
+                    sg = self.tgamma_sign
+                    er = (efit_er_kfile_text(in1) if sg == 1.0 else efit_er_kfile_text(
+                        in1, tgamma=[sg * v for v in TGAMMA_ER], raw=[sg * v for v in TGAMMA_RAW]))
                     with open(os.path.join(rdir, name), "w") as fh:
-                        fh.write(efit_er_kfile_text(in1) if on else kfile_text(in1, base._ins()))
+                        fh.write(er if on else kfile_text(in1, base._ins()))
                     self.generated.append(name)
             return Proc(0)
         if words[:3] == ["rm", "-rf", "--"]:
@@ -140,10 +144,11 @@ class KfileHost(FakeLoginHost):
 TGAMMA_ER, TGAMMA_RAW = [0.102, 0.049, -0.05], [0.1, 0.05, -0.05]
 
 
-def efit_er_kfile_text(in1, tgamma=None):
+def efit_er_kfile_text(in1, tgamma=None, raw=None):
     '''A k-file as EFIT writes it with its own MSE E_r correction on: TGAMMA corrected (:data:`TGAMMA_ER`, or
-    ``tgamma``), TGAMMAUNCOR the raw angle, and MSE_USECER = 1 in its INS group'''
-    text = kfile_text(in1, base._ins(TGAMMA=TGAMMA_ER if tgamma is None else tgamma, TGAMMAUNCOR=TGAMMA_RAW))
+    ``tgamma``), TGAMMAUNCOR the raw angle (:data:`TGAMMA_RAW`, or ``raw``), and MSE_USECER = 1 in its INS group'''
+    text = kfile_text(in1, base._ins(TGAMMA=TGAMMA_ER if tgamma is None else tgamma,
+                                     TGAMMAUNCOR=TGAMMA_RAW if raw is None else raw))
     assert text.endswith("/\n")
     return text[:-2] + "  MSE_USECER = 1  MSE_CERTREE = 1\n/\n"
 
@@ -1357,6 +1362,127 @@ def test_profile_fits_without_ida_lite(tmp_path, device):
     fit = d3d.fit_kinetic_slice(bare, T, setup_only=True, profile_source="profile_fits", on_refusal="record", **ins)
     assert fit.status == "refused_inputs" and fit.record["refusal"]["stage"] == "measurements"
     assert "correction was not applied (TGAMMA equals TGAMMAUNCOR on 2 of 2 active" in fit.record["refusal"]["message"]
+
+
+# ------------------------------------------------------------------------------------------------ E_r source of the MSE
+def _groups_equal(a, b, names):
+    for name in names:
+        ga, gb = a.measurements.groups[name], b.measurements.groups[name]
+        for f in ("measured", "sigma", "weight", "valid"):
+            assert _same_bits(getattr(ga, f), getattr(gb, f)), (name, f)
+
+
+def test_mse_er_source_apart_from_the_profile_source(tmp_path, device, monkeypatch):
+    '''mse_er_source is chosen apart from the profile source.  Not given, it is the profile source's own (the IDA-lite
+    E_r with the IDA-lite profiles, EFIT's own k-file with the profile fits), and the inputs are those of the same
+    source named explicitly, bit for bit.  "efit_kfile" with the IDA-lite profiles: the MSE group is the switch-on
+    k-file's (the profile-fit route's group, bit for bit), every other group, the profiles and the sources are the
+    IDA-lite route's, the IDA-lite E_r is not read; the record states the source and how it was chosen.'''
+    from OpenFUSIONToolkit.machines.d3d import profiles as P
+    path = fetch(tmp_path, device, profile_tree="PROF")[0]                     # both k-file stores at the slice
+    ins = inputs(tmp_path)
+    fits_ins = dict(ins, ida_lite=None)
+    d = d3d.fit_kinetic_slice(path, T, setup_only=True, **ins)
+    e = d3d.fit_kinetic_slice(path, T, setup_only=True, mse_er_source="ida_lite", **ins)
+    assert d.record["mse_er_source"] == {"value": "ida_lite",
+                                         "chosen_by": "the profile source's own (mse_er_source not given)"}
+    assert e.record["mse_er_source"] == {"value": "ida_lite", "chosen_by": "the caller"}
+    sd, se = d.inputs["slice_data"], e.inputs["slice_data"]
+    _groups_equal(sd, se, sd.measurements.groups)
+    assert all(_same_bits(x, y) for x, y in zip(sd.initial_profiles, se.initial_profiles))
+    J = d3d.kinetic_fit.jsonable
+    assert json.dumps(J(d.record["mse_er_correction"])) == json.dumps(J(e.record["mse_er_correction"]))
+    f = d3d.fit_kinetic_slice(path, T, setup_only=True, profile_source="profile_fits", **fits_ins)
+    g = d3d.fit_kinetic_slice(path, T, setup_only=True, profile_source="profile_fits", mse_er_source="efit_kfile",
+                              **fits_ins)
+    assert f.record["mse_er_source"]["value"] == g.record["mse_er_source"]["value"] == "efit_kfile"
+    _groups_equal(f.inputs["slice_data"], g.inputs["slice_data"], ["mse"])
+    with monkeypatch.context() as mp:
+        def unread(*a, **k):
+            raise AssertionError("the IDA-lite E_r was read on the k-file route")
+        mp.setattr(P, "ida_lite_mse_er", unread)
+        k = d3d.fit_kinetic_slice(path, T, setup_only=True, mse_er_source="efit_kfile", **ins)
+    assert k.status == "setup_only" and k.record["mse_er_source"] == {"value": "efit_kfile", "chosen_by": "the caller"}
+    sk = k.inputs["slice_data"]
+    _groups_equal(sk, f.inputs["slice_data"], ["mse"])
+    _groups_equal(sk, sd, [n for n in sd.measurements.groups if n != "mse"])
+    assert all(_same_bits(x, y) for x, y in zip(sk.initial_profiles, sd.initial_profiles))
+    xs = np.linspace(0.0, 1.0, 41)
+    kp, kd = sk.kinetics.profiles_at(psi_n=xs), sd.kinetics.profiles_at(psi_n=xs)
+    assert set(kp) == set(kd) and all(_same_bits(kp[n], kd[n]) for n in kp)
+    assert _same_bits(sk.sources.p_fast, sd.sources.p_fast)
+    opts = k.record["measurements"]["options"]
+    assert opts["er_corrected"] is True and opts["mse_from_kfile"] is True
+    so = k.record["kinetics"]["sources_of"]
+    assert so["mse_er"].startswith("EFIT's own MSE E_r correction: k-file " + d3d.kfile_name(5, 2510))
+    assert so["profiles"].startswith("IDA-lite file") and so["ti_coverage_points"].startswith("IDA-lite file")
+    assert k.record["mse_er_correction"]["route"] == "EFIT's own (k-file with MSE_USECER = 1)"
+    assert k.record["kinetics"]["ida_lite"] is not None and k.record["profile_source"] == "ida_lite"
+    assert not np.array_equal(sk.measurements.groups["mse"].measured, sd.measurements.groups["mse"].measured)
+
+
+def test_mse_er_source_refusals(tmp_path, device):
+    '''An unknown E_r source and the IDA-lite E_r with the profile fits are refused before anything is read (a
+    discharge file that does not exist is not reached), by the single slice and by the series.'''
+    ins = inputs(tmp_path)
+    missing = str(tmp_path / "absent.h5")
+    for bad in ("efit", "IDA_LITE", 1):
+        with pytest.raises(d3d.KineticOverrideRefused, match="mse_er_source must be one of \\('ida_lite', "
+                                                             "'efit_kfile'\\)"):
+            d3d.fit_kinetic_slice(missing, T, setup_only=True, mse_er_source=bad, **ins)
+    msg = "mse_er_source='ida_lite' with profile_source='profile_fits' is not taken"
+    with pytest.raises(d3d.KineticOverrideRefused, match=msg):
+        d3d.fit_kinetic_slice(missing, T, setup_only=True, profile_source="profile_fits", mse_er_source="ida_lite",
+                              **dict(ins, ida_lite=None))
+    with pytest.raises(d3d.KineticOverrideRefused, match=msg):
+        d3d.fit_kinetic_series(missing, (2.50, 2.51), setup_only=True, profile_source="profile_fits",
+                               mse_er_source="ida_lite", **dict(ins, ida_lite=None))
+    with pytest.raises(d3d.KineticOverrideRefused, match="mse_er_source must be one of"):
+        d3d.fit_kinetic_series(missing, (2.50, 2.51), setup_only=True, mse_er_source="efit", **ins)
+    assert d3d.kinetic_fit.MSE_ER_COMBINATIONS == {"ida_lite": ("ida_lite", "efit_kfile"),
+                                                   "profile_fits": ("efit_kfile",)}
+
+
+@pytest.mark.parametrize("bt_sign", [1.0, -1.0])
+def test_kfile_er_route_in_the_four_directions(tmp_path, device, bt_sign):
+    '''The IDA-lite profiles with EFIT's own E_r-corrected MSE (mse_er_source="efit_kfile") for both directions of
+    the plasma current and of the toroidal field: the g-file read with COCOS 1 / 7 and every sign check passing, the
+    MSE group the switch-on k-file's TGAMMA as stored (the lab sign: TGAMMA odd in the poloidal field), stated
+    E_r-corrected.  The mirror image of a discharge (every poloidal-field quantity, the k-file's angles included,
+    negated; the beams reversed) gives the same setup in the positive-current frame bit for bit and the measurements
+    exactly negated, with equal uncertainties, weights and validity.'''
+    fits = {}
+    for sgn in (1.0, -1.0):
+        h = mirror_host(sgn, bt_sign)
+        h.tgamma_sign = sgn
+        path = fetch(tmp_path, device, name=f"k{sgn:+.0f}.h5", host=h, profile_tree="PROF")[0]
+        ins = dict(inputs(tmp_path), beam_description=nbi_description(tmp_path / f"nbi{sgn:+.0f}.h5", mirror=sgn < 0))
+        fits[sgn] = d3d.fit_kinetic_slice(path, T, setup_only=True, mse_er_source="efit_kfile", **ins)
+    for sgn, fit in fits.items():
+        assert fit.status == "setup_only" and fit.record["mse_er_source"]["value"] == "efit_kfile"
+        assert fit.record["anchor"]["cocos"] == (1 if sgn > 0 else 7) and all(
+            v["pass"] for k, v in fit.record["anchor"]["sign_checks"].items() if k != "refusing")
+        assert fit.record["frame"]["discharge"] == {"ip_sign": sgn, "bt_sign": bt_sign}
+        tab = fit.inputs["kinetic_inputs"]["slice_tables"].tables["mse"]
+        assert np.array_equal(tab.measured, sgn * np.asarray(TGAMMA_ER)) and list(tab.valid) == [True, True, False]
+        assert np.array_equal(tab.meta["tan_gamma_uncorrected"], sgn * np.asarray(TGAMMA_RAW))
+        g = fit.inputs["slice_data"].measurements.groups["mse"]
+        assert bool(g.meta["er_corrected"]) and np.sign(fit.inputs["slice_data"].F0) == bt_sign
+    p, n = fits[1.0], fits[-1.0]
+    sp, sn = p.inputs["slice_data"], n.inputs["slice_data"]
+    rr, zz = np.meshgrid(np.linspace(1.3, 2.1, 9), np.linspace(-0.6, 0.6, 7))
+    nodes = np.column_stack([rr.ravel(), zz.ravel()])
+    assert _same_bits(sp.start(nodes), sn.start(nodes)) and _same_bits(sp.boundary, sn.boundary)
+    assert all(_same_bits(a, b) for a, b in zip(sp.initial_profiles, sn.initial_profiles)) and sp.F0 == sn.F0
+    for f in ("psi_n", "p_fast", "jdotb_cd", "jtor_r0_cd"):
+        assert _same_bits(getattr(sp.sources, f), getattr(sn.sources, f)), f
+    gp, gn = sp.measurements.groups, sn.measurements.groups
+    assert set(gp) == set(gn) == {"flux_loop", "bpol_probe", "pf_current", "ip", "mse"}
+    for name in gp:
+        a, b = gp[name], gn[name]
+        assert _same_bits(np.negative(np.asarray(a.measured, float)), np.asarray(b.measured, float)), name
+        for attr in ("sigma", "weight", "valid"):
+            assert _same_bits(getattr(a, attr), getattr(b, attr)), (name, attr)
 
 
 # ------------------------------------------------------------------------------------------------ fast-ion source

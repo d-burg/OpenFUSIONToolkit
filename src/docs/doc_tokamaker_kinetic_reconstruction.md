@@ -788,7 +788,8 @@ see "Beam description" below).
 `dry_run=True` lists every command, the tree check, the generation's and the beam description's included.
 
 `fit_kinetic_slice` composes the readers above: the measurements over 2 x `TAVEM`, flux storage from `PSIREF`, the Ip
-and E-coil uncertainties by the k-file bit rule, MSE corrected with the IDA-lite E_r, the EFIT run's g-file as anchor
+and E-coil uncertainties by the k-file bit rule, MSE corrected for E_r by the source `mse_er_source` (see "E_r source of
+the MSE correction" below), the EFIT run's g-file as anchor
 and start, the IDA-lite profiles with the checked Z_eff rule and the T_i coverage points, the beams from the power
 nodes and the `nbi` description through the beam model (its fast-ion density in a second assembly of the profiles,
 its fast-ion pressure and driven current as the sources; the driven current is flagged not validated by the model),
@@ -1000,17 +1001,28 @@ fit = d3d.fit_kinetic_slice(case, 2.495, mesh='<mesh>.h5', beam_description='<nb
 n_e, T_e, T_i (the carbon temperature) and the carbon density are read at the slice (`d3d.profiles_at`, linear in time
 between stored times at most 40 ms apart; stored times in ms), interpolated onto normalized toroidal rho 0..1 and
 placed on the fit's own surfaces by it. Z_eff is the named candidate of the carbon-density fit (Z = 6; the checked
-rule is not used) and no midplane radius is supplied. The MSE is EFIT's own E_r-corrected MSE: the MSE block
-(`TGAMMA`, `SGAMMA`, `FWTGAM` and the chord geometry) of the run's k-file at the slice generated with EFIT's correction
-on, which corrects for the toroidal-rotation term only. It is refused when the file holds no such k-file at the slice,
-when the stored k-file does not switch the correction on, or when EFIT did not apply it (`TGAMMA` equal to
-`TGAMMAUNCOR`, as EFIT leaves it when it finds no rotation data). The T_i coverage check (the same check and
+rule is not used) and no midplane radius is supplied. The MSE is EFIT's own E_r-corrected MSE
+(`mse_er_source='efit_kfile'`, the only E_r source taken with the profile fits; see below). The T_i coverage check (the same check and
 limit as on the default route) takes the input points of the profile-fit tree's own T_i fit (`ITEMPFIT:RAWDATA`,
 fetched with the fits; `d3d.profile_fit_points_at`) from the stored time(s) the fit at the slice is taken from: their
 position is the fit's own normalized toroidal rho, mapped to psi_N by the anchor g-file; points beyond rho 1 are
 outside the plasma and are not used. `fit.record['ti_coverage_points']` records the rows, the counts and the mapping.
 An IDA-lite file given with the profile fits is refused (`KineticOverrideRefused`): nothing of this route comes from
 it; use the default route for the IDA-lite profiles and E_r.
+
+E_r source of the MSE correction. It is chosen apart from the profile source with `mse_er_source`
+(`d3d.kinetic_fit.MSE_ER_SOURCES`; the combinations taken are `d3d.kinetic_fit.MSE_ER_COMBINATIONS`, any other is
+refused before anything is read):
+
+| `mse_er_source` | MSE angles | profile sources |
+|-----------------|------------|-----------------|
+| `'ida_lite'` | the EFIT run's stored MSE angles, corrected by this module with the IDA-lite file's E_r and d psi_N/dR at the outboard midplane (see the MSE E_r correction above) | IDA-lite only |
+| `'efit_kfile'` | EFIT's own E_r-corrected MSE: the MSE block (`TGAMMA`, `SGAMMA`, `FWTGAM` and the chord geometry) of the run's k-file at the slice generated with EFIT's correction on (`/efit/<tree>/kfiles_mse_er`), which corrects for the toroidal-rotation term only | IDA-lite or profile fits |
+
+Not given, it is the profile source's own: `'ida_lite'` with the IDA-lite profiles, `'efit_kfile'` with the profile
+fits. The k-file route is refused when the file holds no such k-file at the slice, when the stored k-file does not
+switch the correction on, or when EFIT did not apply it (`TGAMMA` equal to `TGAMMAUNCOR`, as EFIT leaves it when it
+finds no rotation data). `fit.record['mse_er_source']` states the source.
 `fit.record['kinetics']['sources_of']` states the source of the profiles, the MSE E_r, Z_eff, the T_i coverage points
 and the midplane radius. Known differences from the IDA-lite route on the DIII-D validation suite: the pedestal sits
 0.03-0.04 further in in psi_N, q95 is about 0.2 lower, and slices whose edge Z_eff from the carbon-density fit exceeds
@@ -1028,6 +1040,7 @@ and the midplane radius. Known differences from the IDA-lite route on the DIII-D
 | `mse_from_kfile=True: no k-file of EFIT run ... with EFIT's MSE E_r switch on` | profile fits: fetch with `fetch_kinetic(..., profile_tree=...)`, which generates it |
 | `KineticInputMissing: ... takes the input points of the ion-temperature fit` | profile fits: fetch with `fetch_kinetic(..., profile_tree=...)`, which stores them |
 | `KineticOverrideRefused: ida_lite: an IDA-lite file is not taken with profile_source='profile_fits'` | drop `ida_lite=`, or use the default route |
+| `KineticOverrideRefused: mse_er_source='ida_lite' with profile_source='profile_fits' is not taken` | `mse_er_source='efit_kfile'`, or the IDA-lite profiles with their file |
 | `KineticInputMissing: ... no finite input point of ITEMPFIT` | the T_i fit has no input point at the slice: T_i is not measured there |
 | `KineticOverrideRefused: unknown override(s)` | name a key of `d3d.KINETIC_DEFAULTS` |
 | `KineticInputMissing: ... no transport-code run` / `... lacks [...]` | fetch it with `fetch_kinetic(..., transport_tree=...)` |

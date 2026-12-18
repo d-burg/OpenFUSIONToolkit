@@ -77,6 +77,23 @@ def test_series_inputs_are_the_single_slice_inputs(tmp_path, device):
     assert rec["status"] == "setup_only" and rec["times_s"] == list(TIMES)
 
 
+def test_series_takes_the_mse_er_source(tmp_path, device):
+    '''mse_er_source is handed to every slice: each slice's inputs are those fit_kinetic_slice assembles with it, bit
+    for bit, and each slice's record states it; not given, each slice takes the profile source's own.'''
+    path = kf.fetch(tmp_path, device, times=list(TIMES), profile_tree="PROF")[0]      # switch-on k-files at both times
+    ins = kf.inputs(tmp_path)
+    fs = d3d.fit_kinetic_series(path, TIMES, out_dir=str(tmp_path / "s"), setup_only=True, mse_er_source="efit_kfile",
+                                **ins)
+    assert fs.status == "setup_only"
+    for t, e in zip(TIMES, fs.slices):
+        assert e["setup"].record["mse_er_source"] == {"value": "efit_kfile", "chosen_by": "the caller"}
+        ref = d3d.fit_kinetic_slice(path, t, setup_only=True, mse_er_source="efit_kfile", **ins)
+        _same_inputs(e["setup"].inputs["slice_data"], ref.inputs["slice_data"])
+        assert e["setup"].inputs["slice_data"].measurements.groups["mse"].meta["er_corrected"]
+    fd = d3d.fit_kinetic_series(path, TIMES, out_dir=str(tmp_path / "d"), setup_only=True, **ins)
+    assert [e["setup"].record["mse_er_source"]["value"] for e in fd.slices] == ["ida_lite", "ida_lite"]
+
+
 def test_repeated_inputs_at_several_series_times(tmp_path, device, monkeypatch):
     '''input_times: the inputs of one stored time at several series times (a series that should stand still): every
     slice takes the inputs of that time; the slice handed to the front end carries the series time as its measurement

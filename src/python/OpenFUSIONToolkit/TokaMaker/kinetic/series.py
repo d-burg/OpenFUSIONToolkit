@@ -1086,6 +1086,14 @@ def _carry_probe_correction(fm, pc_prev, labels_prev):
     return np.array([prev.get(lab, 0.0) for lab in labels], dtype=float)
 
 
+def _covariance_record(fr):
+    """RECORD of a fit's covariance in the single-slice record's layout (key ``covariance``): the square matrix of the
+    fit's own covariance as nested lists, rows and columns in the order of ``free`` (None where the fit returned
+    none).  Nothing reads it."""
+    cov = getattr(fr, "covariance", None)
+    return None if cov is None else np.asarray(cov, float).tolist()
+
+
 def _slice_record(fm, res, sl, label, extra=None):
     """Distilled record of one solved slice (no measured values)."""
     ms = sl.measurements
@@ -1330,6 +1338,7 @@ def _run_series(fm, slices, cfg, settings=None, start_psi=None, initial_profiles
                 label=sl0.label, time=sl0.time, status=REFUSED_FIRST_SLICE_RAMP_HELD, fit_status=fr.status,
                 n_solves=fm.n_solves - n0, reason=str(err),
                 fit=dict(status=fr.status, free=list(fr.free), theta=fr.theta.tolist(), sigma=fr.sigma.tolist(),
+                         covariance=_covariance_record(fr),
                          prior={n: fr.record["specs"].get(n, {}).get("prior") for n in fr.free}, chi2=fr.chi2,
                          params=fr.params, n_solves=fr.record.get("n_solves"), wall_s=fr.record.get("wall_s"),
                          iterations=len(fr.record.get("iterations") or ()),
@@ -1370,6 +1379,7 @@ def _run_series(fm, slices, cfg, settings=None, start_psi=None, initial_profiles
             out["initial_fit_nonconverged_start"] = dict(status=fr.status, policy=s.initial_fit_nonconverged,
                                                          note=start_note)
         fitrec = dict(status=fr.status, start_label=start_note, free=list(fr.free), theta=fr.theta.tolist(), sigma=fr.sigma.tolist(),
+                      covariance=_covariance_record(fr),
                       prior={n: fr.record["specs"].get(n, {}).get("prior") for n in fr.free}, chi2=fr.chi2,
                       n_solves=fr.record["n_solves"], wall_s=fr.record["wall_s"],
                       iterations=len(fr.record["iterations"]), stopping=fr.record.get("final_stopping_tests"),
@@ -2120,6 +2130,7 @@ def _filter_absorb(fm, sl, cfg, s, state_fn, fr, pred, holder):
     stale = holder.get("end")       # advanced by the LAST solve of the fit (a column, a trial or the center)
     c = fr.record.get("center")
     filt = dict(status=fr.status, absorbed=False, free=list(fr.free), theta=fr.theta.tolist(), sigma=fr.sigma.tolist(),
+                covariance=_covariance_record(fr),
                 ip_fit=fr.record.get("ip_fit"), flux_offset=(fr.chi2 or {}).get("flux_offset"),
                 prior={n: fr.record["specs"].get(n, {}).get("prior") for n in fr.free}, chi2=fr.chi2,
                 n_solves=fr.record["n_solves"], wall_s=fr.record["wall_s"],

@@ -137,7 +137,7 @@ def _repeat_series(monkeypatch, sawtooth, rule=None, ip_sign=1.0, f0_sign=1.0, n
     lag = SD._lag()
     q_floor = sawtooth == "q_floor"
     ip = IP_LOW_Q if q_floor else SD.IP0
-    cfg = SD._cfg(q_floor=1.0) if q_floor else SD._cfg()
+    cfg = SD._cfg(q_floor=1.0) if q_floor else SD._cfg(core_relaxation="none")
     st0, _, _ = _closure(lag, cfg, ip, q_floor=q_floor)
     st0 = CurrentState(st0.rho_faces, st0.psi, st0.psi_boundary, 0.0)      # the assembly's state carries no part
     F0 = f0_sign * abs(SD.GEO.F0)
@@ -251,7 +251,7 @@ def test_refit_on_identical_slices_is_the_first_fits_model(monkeypatch, sawtooth
     series then stands still there; the amplitudes stand from the refit on."""
     q_floor = sawtooth == "q_floor"
     ip = IP_LOW_Q if q_floor else SD.IP0
-    cfg = SD._cfg(q_floor=1.0) if q_floor else SD._cfg()
+    cfg = SD._cfg(q_floor=1.0) if q_floor else SD._cfg(core_relaxation="none")
     lag = SD._lag()
     same, st0, _ = _repeat_series(monkeypatch, sawtooth, refit=(AMPS, 0.0))
     span = np.ptp(_gf(st0))

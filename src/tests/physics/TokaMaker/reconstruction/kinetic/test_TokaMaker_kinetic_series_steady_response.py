@@ -52,7 +52,7 @@ def _trial_series(monkeypatch, sawtooth, lag, trials):
     fit's parameters on the prediction's geometry.  Returns ``(out, states, cfg, ip, st0)``."""
     q_floor = sawtooth == "q_floor"
     ip = ST.IP_LOW_Q if q_floor else SD.IP0
-    cfg = SD._cfg(q_floor=1.0) if q_floor else SD._cfg()
+    cfg = SD._cfg(q_floor=1.0) if q_floor else SD._cfg(core_relaxation="none")
     st0, _, _ = ST._closure(lag, cfg, ip, q_floor=q_floor)
     st0 = CurrentState(st0.rho_faces, st0.psi, st0.psi_boundary, 0.0)
     fm = SD.FakeFM(dict(pred=lag))

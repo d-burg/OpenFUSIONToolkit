@@ -119,7 +119,7 @@ def _ramp_first_slice(monkeypatch, ramp, params_extra):
 
     monkeypatch.setattr(SE._fit, "reconstruct", reconstruct)
     s = SE.SeriesSettings(initial="mse_fit", sawtooth="off", filter=False)
-    return SE.run_series(fm, SD._slices(np.arange(3) * 0.02, np.full(3, SD.IP0)), SD._cfg(), s)
+    return SE.run_series(fm, SD._slices(np.arange(3) * 0.02, np.full(3, SD.IP0)), SD._cfg(core_relaxation="none"), s)
 
 
 @pytest.mark.parametrize("ramp, extra", [(dict(rule="auto", choice="held", s_meas=1.2), dict(s_ramp=1.2)),
@@ -170,7 +170,7 @@ def test_series_refuses_settings_changed_after_construction_before_any_fit(monke
     s = SE.SeriesSettings(initial="mse_fit", sawtooth="off", filter=False)
     setattr(s, what, FIT.FitSettings(**kw))
     with pytest.raises(err, match=match):
-        SE.run_series(fm, SD._slices(np.arange(3) * 0.02, np.full(3, SD.IP0)), SD._cfg(), s)
+        SE.run_series(fm, SD._slices(np.arange(3) * 0.02, np.full(3, SD.IP0)), SD._cfg(core_relaxation="none"), s)
     assert seen == [] and fm.n_solves == 0
 
 
@@ -180,7 +180,7 @@ def test_series_refuses_crash_times_set_after_construction_before_any_fit(monkey
     s = SE.SeriesSettings(initial="mse_fit", sawtooth="off", filter=False)
     s.sawtooth, s.crash_times = "crash_times", (0.01,)
     with pytest.raises(NotImplementedError, match="crash times"):
-        SE.run_series(fm, SD._slices(np.arange(3) * 0.02, np.full(3, SD.IP0)), SD._cfg(), s)
+        SE.run_series(fm, SD._slices(np.arange(3) * 0.02, np.full(3, SD.IP0)), SD._cfg(core_relaxation="none"), s)
     assert seen == []
 
 
@@ -221,7 +221,7 @@ def test_series_slice_records_state_the_settings_each_fit_used(monkeypatch):
     _stating_settings(monkeypatch, SE._fit.reconstruct)
     first = FIT.FitSettings(anchor_follow=False, max_iter=7)
     s = SE.SeriesSettings(initial="mse_fit", sawtooth="off", filter=False, initial_fit=first)
-    out = SE.run_series(fm, SD._slices(np.arange(3) * 0.02, np.full(3, SD.IP0)), SD._cfg(), s)
+    out = SE.run_series(fm, SD._slices(np.arange(3) * 0.02, np.full(3, SD.IP0)), SD._cfg(core_relaxation="none"), s)
     f0 = out["slices"][0]["fit"]["settings"]
     assert f0["mark"].endswith(":mse_fit") and _unmarked(f0) == first.as_dict()
     assert _unmarked(f0) != FIT.FitSettings().as_dict()
@@ -234,7 +234,7 @@ def test_series_slice_records_state_the_settings_each_fit_used(monkeypatch):
     _stating_settings(monkeypatch, SD._fake_reconstruct("converged", lags))
     st = SE.SeriesSettings(initial="relaxed", sawtooth="off", filter=True,
                            filter_fit=FIT.FitSettings(anchor_follow=False, max_iter=5))
-    out = SE.run_series(fm, SD._slices([0.0, 0.02, 0.04], [SD.IP0, 1.01 * SD.IP0, 1.02 * SD.IP0]), SD._cfg(), st)
+    out = SE.run_series(fm, SD._slices([0.0, 0.02, 0.04], [SD.IP0, 1.01 * SD.IP0, 1.02 * SD.IP0]), SD._cfg(core_relaxation="none"), st)
     assert out["slices"][0]["fit"] is None
     for r in out["slices"][1:]:
         f = r["filter"]["settings"]

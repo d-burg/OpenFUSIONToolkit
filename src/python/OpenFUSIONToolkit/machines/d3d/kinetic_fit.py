@@ -3007,8 +3007,11 @@ def fit_kinetic_series(discharge_file, times=None, *, mesh, export_mesh=None, be
     @param callback Called with each slice's series record after the slice
     @param model_options The current-model settings of every slice, as :func:`fit_kinetic_slice` takes them (a dict of
     :data:`MODEL_OPTION_NAMES`; None: the defaults); recorded in the series record (``model_options``) and in every
-    slice's set-up record.  A setting a series does not carry is refused by the series before any solve
-    (:func:`OpenFUSIONToolkit.TokaMaker.kinetic.series.check_series_model_settings`)
+    slice's set-up record.  Without ``core_relaxation`` in it, the series' own core treatment is taken
+    (:data:`SERIES_CORE_RELAXATION_RULE`: ``"none"`` under ``series_settings.sawtooth="off"``, added to the model
+    options and recorded as ``core_relaxation_from_series``).  A setting a series does not carry, and a
+    ``core_relaxation`` other than the series' own, is refused by the series before any solve, ``setup_only``
+    included (:func:`OpenFUSIONToolkit.TokaMaker.kinetic.series.check_series_model_settings`)
     @param out_dir Directory of the series: one directory per slice ``t<ms of the series time, 5 digits>`` (None:
     nothing is kept)
     Every other argument and the overrides (keys of KINETIC_DEFAULTS) as :func:`fit_kinetic_slice`, applied to every
@@ -3049,6 +3052,8 @@ def fit_kinetic_series(discharge_file, times=None, *, mesh, export_mesh=None, be
         raise KineticOverrideRefused("fit_settings and series_settings are both given: with series_settings the "
                                      "first-slice fit's settings are series_settings.initial_fit; put the first-slice "
                                      "settings there and leave fit_settings out")
+    kinetic_series.check_series_settings(series_settings)    # a settings object changed after it was built
+    core_from_series = _series_core_relaxation(mopts, series_settings)
     case = discharge_file if isinstance(discharge_file, KineticCase) else None
     if case is not None and out_dir is None:
         out_dir = os.path.join(case.directory, f"series_t{int(round(times[0] * 1e3)):05d}_"
@@ -3068,13 +3073,44 @@ def fit_kinetic_series(discharge_file, times=None, *, mesh, export_mesh=None, be
             profile_source=profile_source, profile_tree=profile_tree, mse_er_source=mse_er_source,
             fast_ion_source=fast_ion_source, fit_settings=fit_settings, beam_time_axis=beam_time_axis, ida_lite_time_unit=ida_lite_time_unit,
             **({"model_options": mopts} if mopts else {})),
-            overrides, setup_only, write_gfile, series_settings, label, oft_env, callback, window_rec=window_rec)
+            overrides, setup_only, write_gfile, series_settings, label, oft_env, callback, window_rec=window_rec,
+            core_from_series=core_from_series)
+
+
+#: How the series front end states the core treatment in the model settings (:func:`fit_kinetic_series`).
+SERIES_CORE_RELAXATION_RULE = (
+    "a series sets its core treatment from series_settings.sawtooth and its model settings state the same one: "
+    "without core_relaxation in model_options the series' own (FIRST_SLICE_CORE of the sawtooth mode) is added where "
+    "it is not the model setting's default; a core_relaxation given that differs from it, and an option of the q "
+    "floor in a series without the q floor, are refused before any solve")
+
+
+def _series_core_relaxation(mopts, s):
+    '''The series' own core treatment added to the front end's model options ``mopts`` (changed in place) when the
+    caller did not give ``core_relaxation`` and the series' own (``FIRST_SLICE_CORE[s.sawtooth]``) is not the model
+    setting's default (:data:`SERIES_CORE_RELAXATION_RULE`); returns the record of that (None when nothing was added).
+    A ``core_relaxation`` the caller gave is left as given (the series refuses it when it is not the series' own).
+    Nothing is added either when another model option is given with a value other than its default: every such
+    option is an option of the q floor (or the series refuses it), so a series without the q floor refuses it with
+    its own message before any solve.'''
+    from OpenFUSIONToolkit.TokaMaker.kinetic import series as kinetic_series
+    from OpenFUSIONToolkit.TokaMaker.kinetic.current_model import CurrentModelSettings
+    fields = CurrentModelSettings.__dataclass_fields__
+    own = kinetic_series.FIRST_SLICE_CORE[s.sawtooth]
+    if "core_relaxation" in mopts or own == fields["core_relaxation"].default:
+        return None
+    if any(v != fields[k].default for k, v in mopts.items()):
+        return None
+    mopts["core_relaxation"] = own
+    return dict(core_relaxation=own, sawtooth=s.sawtooth, rule=SERIES_CORE_RELAXATION_RULE)
 
 
 def _run_series(discharge_file, case, times, input_times, root, keep, K, fe_rec, kw, overrides, setup_only,
-                write_gfile, s, label, oft_env, callback, window_rec=None):
+                write_gfile, s, label, oft_env, callback, window_rec=None, core_from_series=None):
     ''':func:`fit_kinetic_series` once its arguments are checked (``root``: the series directory; ``window_rec``:
-    the record of ``profile_window``, stored as the series record's ``profile_window`` when given)'''
+    the record of ``profile_window``, stored as the series record's ``profile_window`` when given;
+    ``core_from_series``: the record of the core treatment taken from the series' mode, stored as
+    ``core_relaxation_from_series`` when given)'''
     import time as _time
     from OpenFUSIONToolkit.TokaMaker.kinetic.fit import q_axis_record
     from OpenFUSIONToolkit.TokaMaker.reconstruction import kinetic_reconstruction, kinetic_slice_data, kinetic_slice_result
@@ -3089,6 +3125,8 @@ def _run_series(discharge_file, case, times, input_times, root, keep, K, fe_rec,
         rec["profile_window"] = window_rec
     if kw.get("model_options"):
         rec["model_options"] = dict(kw["model_options"])
+    if core_from_series is not None:
+        rec["core_relaxation_from_series"] = dict(core_from_series)
     paths = {"series_record": os.path.join(root, "series_record.json")} if keep else {}
 
     def finish(status, **more):
@@ -3143,12 +3181,13 @@ def _run_series(discharge_file, case, times, input_times, root, keep, K, fe_rec,
                                    d.F0, d.start, coil_roles=d.coil_roles, reference_points=d.reference_points,
                                    initial_profiles=d.initial_profiles, params0=d.params0)
         data.append(d)
+    # the series settings and the model settings a series does not take (its own checks, made again when the series
+    # starts) refuse the call here, setup_only included, before the solver environment and the reconstruction are made
+    from OpenFUSIONToolkit.TokaMaker.kinetic import series as kinetic_series
+    kinetic_series.check_series_settings(s)
+    kinetic_series.check_series_model_settings(recon0.model_settings, s)
     if setup_only:
         return finish("setup_only", slices=[dict(e, setup=fs) for e, fs in zip(entries, setups)])
-    # the model settings a series does not take (its own check, made again when the series starts) refuse the run here,
-    # before the solver environment and the reconstruction are made
-    from OpenFUSIONToolkit.TokaMaker.kinetic import series as kinetic_series
-    kinetic_series.check_series_model_settings(recon0.model_settings, s)
     env = _series_env(oft_env, K)
     # the reconstruction states the first-slice fit's settings in effect (series_settings.initial_fit, with the first
     # slice's measured rate where the ramp-up rule takes it); the series run takes them from series_settings

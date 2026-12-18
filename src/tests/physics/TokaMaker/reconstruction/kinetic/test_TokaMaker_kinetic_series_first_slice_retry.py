@@ -68,7 +68,7 @@ def _series(monkeypatch, direct, rerun="converged", core_start="staged_on_failur
     SD._no_core_effect_record(monkeypatch)
     s = SE.SeriesSettings(initial="mse_fit", sawtooth="off", steady_state_check=False, filter=False,
                           initial_fit=FIT.FitSettings(free=FREE, core_start=core_start))
-    out = SE.run_series(fm, SD._slices([0.0, 0.015], [SD.IP0, SD.IP0]), SD._cfg(), s)
+    out = SE.run_series(fm, SD._slices([0.0, 0.015], [SD.IP0, SD.IP0]), SD._cfg(core_relaxation="none"), s)
     return out, seen
 
 

@@ -69,7 +69,7 @@ def _series(monkeypatch, sawtooth, a_eta, refit=None, ip_sign=1.0, f0_sign=1.0, 
     lag = SD._lag()
     q_floor = sawtooth == "q_floor"
     ip = ST.IP_LOW_Q if q_floor else SD.IP0
-    cfg = SD._cfg(q_floor=1.0) if q_floor else SD._cfg()
+    cfg = SD._cfg(q_floor=1.0) if q_floor else SD._cfg(core_relaxation="none")
     st0, _ = _closure(lag, cfg, ip, a_eta, q_floor=q_floor)
     F0 = f0_sign * abs(SD.GEO.F0)
     fm = SD.FakeFM(dict(pred=lag), F0=F0)

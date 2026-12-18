@@ -141,21 +141,24 @@ def test_series_default_model_settings_pass_the_check():
 
 
 # ============================================================== the core treatment is the series' own
-def test_series_refuses_a_core_treatment_other_than_its_own_before_any_solve(monkeypatch):
-    """A series sets its core treatment from SeriesSettings.sawtooth: core_relaxation 'none' in the model settings of
-    a series with the q floor is refused before any solve, with a message pointing to SeriesSettings.sawtooth (it was
-    replaced by the series' own choice while the model settings recorded 'none').  The series' own value passes, and
-    so does the setting's default in a series without the q floor (the default model settings)."""
+@pytest.mark.parametrize("sawtooth, core", [("q_floor", "none"), ("off", "q_floor")])
+def test_series_refuses_a_core_treatment_other_than_its_own_before_any_solve(monkeypatch, sawtooth, core):
+    """A series sets its core treatment from SeriesSettings.sawtooth and its model settings state that same
+    treatment: any other core_relaxation is refused before any solve, the setting's default included (core_relaxation
+    'q_floor', the default, in a series with sawtooth 'off': the record would show 'q_floor' beside the series'
+    'none'), with a message naming SeriesSettings.sawtooth and the value to pass.  The series' own value passes."""
     fm, slices = _series_inputs(monkeypatch)
-    cfg = SD._cfg(core_relaxation="none")
-    with pytest.raises(ValueError, match=r"core_relaxation='none' is refused in a series with sawtooth='q_floor'.*"
-                                         r"SeriesSettings\.sawtooth"):
-        SE.run_series(fm, slices, cfg, settings=SE.SeriesSettings())
+    cfg = SD._cfg(core_relaxation=core)
+    own = SE.FIRST_SLICE_CORE[sawtooth]
+    assert own != core
+    with pytest.raises(ValueError, match=rf"core_relaxation='{core}' is refused in a series with "
+                                         rf"SeriesSettings\.sawtooth='{sawtooth}': pass core_relaxation='{own}'"):
+        SE.run_series(fm, slices, cfg, settings=SE.SeriesSettings(sawtooth=sawtooth))
     assert fm.n_solves == 0
-    assert SE.CORE_RELAXATION_DEFAULT == CM.CurrentModelSettings().core_relaxation == SE.FIRST_SLICE_CORE["q_floor"]
-    SE.check_series_model_settings(cfg, SE.SeriesSettings(sawtooth="off"))           # the series' own: none
-    SE.check_series_model_settings(SD._cfg(), SE.SeriesSettings(sawtooth="off"))     # the setting's default
-    SE.check_series_model_settings(SD._cfg(), SE.SeriesSettings())                   # the series' own: q floor
+    with pytest.raises(ValueError, match=r"SeriesSettings\.sawtooth"):
+        SE.check_series_model_settings(cfg, SE.SeriesSettings(sawtooth=sawtooth))
+    SE.check_series_model_settings(SD._cfg(core_relaxation=own), SE.SeriesSettings(sawtooth=sawtooth))
+    assert CM.CurrentModelSettings().core_relaxation == SE.FIRST_SLICE_CORE["q_floor"]
 
 
 def test_series_without_the_q_floor_refuses_a_q_floor_value_before_any_solve(monkeypatch):
@@ -166,9 +169,11 @@ def test_series_without_the_q_floor_refuses_a_q_floor_value_before_any_solve(mon
     fm, slices = _series_inputs(monkeypatch)
     with pytest.raises(ValueError, match=r"q_floor=1\.05 are options of the q floor: refused in a series with "
                                          r"sawtooth='off'"):
-        SE.run_series(fm, slices, cfg, settings=SE.SeriesSettings(sawtooth="off"))
+        SE.run_series(fm, slices, SD._cfg(q_floor=1.05, core_relaxation="none"),
+                      settings=SE.SeriesSettings(sawtooth="off"))
     assert fm.n_solves == 0
-    SE.check_series_model_settings(SD._cfg(q_floor=SAW.DEFAULT_Q_FLOOR), SE.SeriesSettings(sawtooth="off"))
+    SE.check_series_model_settings(SD._cfg(q_floor=SAW.DEFAULT_Q_FLOOR, core_relaxation="none"),
+                                   SE.SeriesSettings(sawtooth="off"))
 
 
 # ============================================================== fit with a supplied state (a filter fit)

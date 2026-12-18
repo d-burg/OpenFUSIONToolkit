@@ -595,22 +595,62 @@ def test_series_takes_the_model_options_and_records_them(tmp_path, device, monke
 
 def test_series_refuses_model_options_another_core_treatment_than_its_own(tmp_path, device, monkeypatch):
     '''model_options that contradict the series' own core treatment (SeriesSettings.sawtooth) are refused before the
-    solver environment and the reconstruction are made: core_relaxation 'none' in a series with the q floor, a q floor
-    value in a series without it.  The consistent pair (sawtooth 'off' with core_relaxation 'none') runs.'''
+    solver environment and the reconstruction are made, and with setup_only too (before its return): core_relaxation
+    'none' in a series with the q floor, core_relaxation 'q_floor' (the setting's default, given) in a series without
+    it, a q floor value in a series without it.  The consistent pair (sawtooth 'off' with core_relaxation 'none')
+    runs.'''
     path = _fetch(tmp_path, device)
     ins = kf.inputs(tmp_path)
     cap = _fake_series(monkeypatch)
-    for k, (opts, st, msg) in enumerate((
-            (dict(core_relaxation="none"), None, r"core_relaxation='none' is refused.*SeriesSettings\.sawtooth"),
-            (dict(q_floor=1.05), S.SeriesSettings(sawtooth="off"), r"q_floor=1\.05 are options of the q floor"))):
-        with pytest.raises(ValueError, match=msg):
-            d3d.fit_kinetic_series(path, TIMES, out_dir=str(tmp_path / f"r{k}"), label="L", model_options=opts,
-                                   series_settings=st, **ins)
-        assert cap == {}            # no solver environment, no reconstruction, no run
+    off = S.SeriesSettings(sawtooth="off")
+    cases = ((dict(core_relaxation="none"), None,
+              r"core_relaxation='none' is refused.*SeriesSettings\.sawtooth='q_floor': pass core_relaxation='q_floor'"),
+             (dict(core_relaxation="q_floor"), off,
+              r"core_relaxation='q_floor' is refused.*SeriesSettings\.sawtooth='off': pass core_relaxation='none'"),
+             (dict(q_floor=1.05), off, r"q_floor=1\.05 are options of the q floor"))
+    for k, (opts, st, msg) in enumerate(cases):
+        for setup_only in (False, True):
+            with pytest.raises(ValueError, match=msg):
+                d3d.fit_kinetic_series(path, TIMES, out_dir=str(tmp_path / f"r{k}{int(setup_only)}"), label="L",
+                                       model_options=opts, series_settings=st, setup_only=setup_only, **ins)
+            assert cap == {}            # no solver environment, no reconstruction, no run
     d3d.fit_kinetic_series(path, TIMES, out_dir=str(tmp_path / "ok"), label="L",
                            model_options=dict(core_relaxation="none"), series_settings=S.SeriesSettings(sawtooth="off"),
                            **ins)
     assert cap["settings"].sawtooth == "off" and cap["model_settings"].core_relaxation == "none"
+
+
+def test_series_without_core_relaxation_takes_the_series_own_core_treatment(tmp_path, device, monkeypatch):
+    '''A caller who sets only SeriesSettings.sawtooth gets model settings with the series' own core treatment: under
+    sawtooth 'off' core_relaxation 'none' is added to the model options (recorded as given by the series, in the
+    series record and every slice's set-up, setup_only included), so the reconstruction's model settings and the
+    record state one core treatment; the settings are those of the explicit consistent pair.  The default series
+    (the q floor, the setting's default) adds nothing and records nothing new.'''
+    path = _fetch(tmp_path, device)
+    ins = kf.inputs(tmp_path)
+    cap = _fake_series(monkeypatch)
+    fs = d3d.fit_kinetic_series(path, TIMES, out_dir=str(tmp_path / "a"), label="L",
+                                series_settings=S.SeriesSettings(sawtooth="off"), **ins)
+    got = cap["model_settings"]
+    assert got.core_relaxation == "none" == S.FIRST_SLICE_CORE["off"]
+    assert fs.record["model_options"] == dict(core_relaxation="none")
+    derived = fs.record["core_relaxation_from_series"]
+    assert derived["core_relaxation"] == "none" and derived["sawtooth"] == "off"
+    assert derived["rule"] == d3d.kinetic_fit.SERIES_CORE_RELAXATION_RULE
+    assert fs.record["settings_in"]["model"]["core_relaxation"] == fs.record["series_settings"][
+        "first_slice_core_relaxation"] == "none"
+    for e in fs.slices:
+        assert e["setup"].record["model_options"] == dict(core_relaxation="none")
+    ref = d3d.fit_kinetic_series(path, TIMES, out_dir=str(tmp_path / "b"), label="L",
+                                 model_options=dict(core_relaxation="none"),
+                                 series_settings=S.SeriesSettings(sawtooth="off"), **ins)
+    assert cap["model_settings"] == got and "core_relaxation_from_series" not in ref.record
+    so = d3d.fit_kinetic_series(path, TIMES, setup_only=True, series_settings=S.SeriesSettings(sawtooth="off"), **ins)
+    assert so.status == "setup_only" and so.record["model_options"] == dict(core_relaxation="none")
+    assert so.record["core_relaxation_from_series"] == derived
+    dflt = d3d.fit_kinetic_series(path, TIMES, out_dir=str(tmp_path / "c"), label="L", **ins)
+    assert cap["model_settings"].core_relaxation == "q_floor"
+    assert "model_options" not in dflt.record and "core_relaxation_from_series" not in dflt.record
 
 
 def test_series_slice_record_states_the_axis_q_record_of_the_fit_made_at_the_slice(tmp_path):

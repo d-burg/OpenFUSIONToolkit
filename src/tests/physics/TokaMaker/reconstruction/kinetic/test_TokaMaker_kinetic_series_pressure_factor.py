@@ -110,7 +110,7 @@ def _setup(monkeypatch, first_free, filter_free, filt=True, hold=True, times=(0.
                                initial_fit=FIT.FitSettings(free=free0, anchor_follow=False),
                                filter_fit=FIT.FitSettings(free=freef, anchor_follow=False), anchor_follow_total=None)
     out = SE.run_series(fm, SD._slices(list(times), [IP0 * (1.0 + 0.01 * k) for k in range(len(times))]),
-                        SD._cfg(), st)
+                        SD._cfg(core_relaxation="none"), st)
     return out, seen
 
 

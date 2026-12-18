@@ -206,7 +206,7 @@ def _filter_setup(monkeypatch, status, noninductive=False, center_q0=None, cfg=N
     _install(monkeypatch, fm, st0, lambda f: f.lags[f.key])
     rec = _fake_reconstruct(status, lags)
     monkeypatch.setattr(SE._fit, "reconstruct", rec)
-    cfg = _cfg() if cfg is None else cfg
+    cfg = _cfg(core_relaxation="none") if cfg is None else cfg
     seen = []
     out = SE.run_series(fm, _slices([0.0, 0.02, 0.04], [IP0, 1.01 * IP0, 1.02 * IP0]), cfg,
                         SE.SeriesSettings(initial="relaxed", sawtooth="off", filter=True),
@@ -412,7 +412,7 @@ def test_filter_times_fit_only_at_the_anchor_slices(monkeypatch):
     _install(monkeypatch, fm, _steady(lags["pred"], IP0), lambda f: f.lags[f.key])
     rec = _fake_reconstruct("converged", lags)
     monkeypatch.setattr(SE._fit, "reconstruct", rec)
-    cfg = _cfg()
+    cfg = _cfg(core_relaxation="none")
     times = [0.0, 0.02, 0.04, 0.06]
     st = SE.SeriesSettings(initial="relaxed", sawtooth="off", filter=True, filter_times=(0.04,))
     out = SE.run_series(fm, _slices(times, [IP0, 1.01 * IP0, 1.02 * IP0, 1.03 * IP0]), cfg, st)
@@ -492,7 +492,7 @@ def test_filter_with_a_fitted_ip_carries_the_state_at_the_fitted_current(monkeyp
     _install(monkeypatch, fm, _steady(lags["pred"], IP0), lambda f: f.lags[f.key])
     k_ip = 1.004
     monkeypatch.setattr(SE._fit, "reconstruct", _fake_reconstruct("converged", lags, extra_params=dict(ip_rel=k_ip - 1.0)))
-    cfg = _cfg()
+    cfg = _cfg(core_relaxation="none")
     out = SE.run_series(fm, _slices([0.0, 0.02, 0.04], [IP0, 1.01 * IP0, 1.02 * IP0]), cfg,
                         SE.SeriesSettings(initial="relaxed", sawtooth="off", filter=True))
     s1 = out["slices"][1]
@@ -541,7 +541,7 @@ def _ip_offset_series(monkeypatch, ip_rel, ip_meas, n, filt=True, sigma_scale=1.
     monkeypatch.setattr(SE._cm, "consistent_solve", consistent)
     monkeypatch.setattr(SE._fit, "reconstruct", reconstruct)
     _no_core_effect_record(monkeypatch)
-    cfg = _cfg()
+    cfg = _cfg(core_relaxation="none")
     out = SE.run_series(fm, _slices(np.arange(n) * 0.02, np.full(n, ip_meas)), cfg,
                         SE.SeriesSettings(initial="relaxed", sawtooth="off", filter=filt))
     assert out["status"] == "completed"
@@ -588,7 +588,7 @@ def test_prediction_after_a_fitted_first_slice_has_no_ip_step(monkeypatch):
                                            stopping_summary=dict(status="converged")))
 
     monkeypatch.setattr(SE._fit, "reconstruct", reconstruct)
-    out = SE.run_series(fm, _slices(np.arange(4) * 0.02, np.full(4, IP0)), _cfg(),
+    out = SE.run_series(fm, _slices(np.arange(4) * 0.02, np.full(4, IP0)), _cfg(core_relaxation="none"),
                         SE.SeriesSettings(initial="mse_fit", sawtooth="off", filter=False))
     assert out["status"] == "completed"
     assert out["slices"][0]["ip_carried_A"] == pytest.approx(0.97 * IP0, rel=1e-12)
@@ -624,7 +624,7 @@ def _series_with_check_cadence(monkeypatch, n, **skw):
     sl = _slices(np.arange(n) * 0.02, np.full(n, IP0))
     for k, x in enumerate(sl):
         x.label = f"s{k}"
-    out = SE.run_series(fm, sl, _cfg(), SE.SeriesSettings(initial="mse_fit", sawtooth="off", filter=False, **skw))
+    out = SE.run_series(fm, sl, _cfg(core_relaxation="none"), SE.SeriesSettings(initial="mse_fit", sawtooth="off", filter=False, **skw))
     return out, called
 
 
@@ -778,7 +778,7 @@ def _series_states(monkeypatch, lag, n_cells, times, ips, psi0_fn, dt_max=None):
     st = SE.SeriesSettings(initial="relaxed", sawtooth="off", filter=False)
     if dt_max is not None:
         st.dt_max = float(dt_max)
-    out = SE.run_series(fm, _slices(times, ips), _cfg(n_cells=n_cells), st)
+    out = SE.run_series(fm, _slices(times, ips), _cfg(n_cells=n_cells, core_relaxation="none"), st)
     assert out["status"] == "completed", out["status"]
     return rc, [_state(s["carried_state"]) for s in out["slices"]]
 
@@ -869,7 +869,7 @@ def _crash_filter_series(monkeypatch, last_call_elsewhere, sawtooth):
     monkeypatch.setattr(SE._cm, "consistent_solve", consistent)
     monkeypatch.setattr(SE._fit, "reconstruct", _fake_reconstruct("converged", lags))
     _no_core_effect_record(monkeypatch)
-    out = SE.run_series(fm, _slices([0.0, 0.02, 0.04, 0.06], np.full(4, ip)), _cfg(),
+    out = SE.run_series(fm, _slices([0.0, 0.02, 0.04, 0.06], np.full(4, ip)), _cfg(core_relaxation=SE.FIRST_SLICE_CORE[sawtooth]),
                         SE.SeriesSettings(initial="relaxed", sawtooth=sawtooth, filter=True, filter_times=(0.02, 0.06)))
     assert out["status"] == "completed"
     return out
@@ -892,7 +892,7 @@ def test_each_slice_is_solved_with_its_own_F0(monkeypatch):
     fm = FakeFM(dict(pred=lag))
     _install(monkeypatch, fm, _steady(lag, IP0), lambda f: f.lags["pred"])
     F0s = [GEO.F0, GEO.F0 * 1.004, None, GEO.F0 * 0.997]
-    out = SE.run_series(fm, _slices(np.arange(4) * 0.02, np.full(4, IP0), F0s), _cfg(),
+    out = SE.run_series(fm, _slices(np.arange(4) * 0.02, np.full(4, IP0), F0s), _cfg(core_relaxation="none"),
                         SE.SeriesSettings(initial="relaxed", sawtooth="off", filter=False))
     assert fm.F0_at_solve == [GEO.F0, GEO.F0 * 1.004, GEO.F0 * 1.004, GEO.F0 * 0.997]
     assert [s["vacuum_F0"]["F0"] for s in out["slices"]] == fm.F0_at_solve
@@ -933,7 +933,7 @@ def _initial_fit_series(monkeypatch, status, policy="refuse", sawtooth="off", in
     if settings_out is not None:
         s.initial_fit = None
         settings_out.append(s)
-    out = SE.run_series(fm, _slices(np.arange(3) * 0.02, np.full(3, IP0)), _cfg(), s)
+    out = SE.run_series(fm, _slices(np.arange(3) * 0.02, np.full(3, IP0)), _cfg(core_relaxation=SE.FIRST_SLICE_CORE[sawtooth]), s)
     return out, seen
 
 
@@ -981,7 +981,7 @@ def _auto_start(monkeypatch, groups, initial="auto", status="converged"):
         sl[0].measurements = SimpleNamespace(groups={g: SimpleNamespace(meta=m, measured=np.array([IP0])) for g, m in groups.items()})
     # steady_state_check off: in the original the first slice's check was made inside the (here mocked) fit, so it
     # was never made on these mocked groups
-    out = SE.run_series(fm, sl, _cfg(), SE.SeriesSettings(initial=initial, sawtooth="off", steady_state_check=False, filter=False))
+    out = SE.run_series(fm, sl, _cfg(core_relaxation="none"), SE.SeriesSettings(initial=initial, sawtooth="off", steady_state_check=False, filter=False))
     return out, seen
 
 
@@ -1064,14 +1064,14 @@ def test_relaxed_start_guard_warns_outside_its_range(monkeypatch):
     fm = FakeFM(dict(pred=lag))
     _install(monkeypatch, fm, _steady(lag, IP0), lambda f: f.lags["pred"])
     sl = _slices(np.arange(2) * 0.02, np.full(2, IP0))
-    out = SE.run_series(fm, sl, _cfg(), SE.SeriesSettings(initial="relaxed", sawtooth="off", filter=False))
+    out = SE.run_series(fm, sl, _cfg(core_relaxation="none"), SE.SeriesSettings(initial="relaxed", sawtooth="off", filter=False))
     g = out["relaxed_start_guard"]
     assert g["warned"] is False and g["q_min"] == pytest.approx(np.min(np.asarray(lag["phys"]["q"])[
         np.asarray(lag["phys"]["rho"]) <= 0.95]))
     sl = _slices(np.arange(2) * 0.02, np.full(2, IP0))
     sl[0].meta["reference_q_min"] = 1.5
     with pytest.warns(RuntimeWarning, match="q_min = 1.5 > 1.2"):
-        out = SE.run_series(fm, sl, _cfg(),
+        out = SE.run_series(fm, sl, _cfg(core_relaxation="none"),
                             SE.SeriesSettings(initial="relaxed", sawtooth="off", filter=False))
     assert out["relaxed_start_guard"]["warned"] and out["status"] == "completed"
 

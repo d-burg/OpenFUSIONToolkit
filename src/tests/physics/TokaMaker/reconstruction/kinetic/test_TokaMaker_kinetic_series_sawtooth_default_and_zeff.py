@@ -43,7 +43,7 @@ def test_q_below_one_without_crashes_is_recorded_only_with_the_floor_off(monkeyp
     SD._install(monkeypatch, fm, SD._steady(lag, ip), lambda f: f.lags["pred"])
     with warnings.catch_warnings(record=True) as w:
         warnings.simplefilter("always")
-        out = SE.run_series(fm, SD._slices(np.arange(3) * 0.02, np.full(3, ip)), SD._cfg(),
+        out = SE.run_series(fm, SD._slices(np.arange(3) * 0.02, np.full(3, ip)), SD._cfg(core_relaxation="none"),
                             SE.SeriesSettings(initial="relaxed", sawtooth="off", filter=False))
     assert out["status"] == "completed" and out["settings"]["sawtooth"] == "off"
     assert len(out["warnings"]) == 3 and all("no crash record" in x["sawtooth"] for x in out["warnings"])
@@ -62,7 +62,7 @@ def test_q_below_one_without_crashes_is_recorded_only_with_the_floor_off(monkeyp
     fm2 = SD.FakeFM(dict(pred=lag1))
     SD._install(monkeypatch, fm2, SD._steady(lag1, SD.IP0), lambda f: f.lags["pred"])
     out2 = SE.run_series(fm2, SD._slices(np.arange(3) * 0.02, np.full(3, SD.IP0)),
-                         SD._cfg(), SE.SeriesSettings(initial="relaxed", sawtooth="off", filter=False))
+                         SD._cfg(core_relaxation="none"), SE.SeriesSettings(initial="relaxed", sawtooth="off", filter=False))
     assert "warnings" not in out2
 
 

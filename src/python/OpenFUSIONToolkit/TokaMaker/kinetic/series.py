@@ -822,7 +822,8 @@ def advance_q_floor(sol, state, t1, settings, dt, q_floor, sol_standing=None, op
     guard (a failure is recorded with ``floor_effect_computed`` False and never ends the series); also the floor's
     branch on every step (``branch_steps``, count per branch) and the smallest distance of the plain steady state's
     axis q from the floor over the steps.  Also, per step (:func:`_step_switch_record`): whether the floor acted, the
-    region's outer edge, the number of switches between consecutive steps and the range of the edge."""
+    region's outer edge, the number of switches between consecutive steps and the range of the edge, and the axis q of
+    the plain steady state the region rule saw."""
     if corrected and sol_standing is not None:
         raise ValueError("the floor on the corrected state acts on the whole state: no standing solver (no split)")
     acc = dict(n_steps=0, n_acted=0, regions=[])
@@ -897,7 +898,9 @@ def _step_switch_record(regions):
     """RECORD of the floor on every diffusion step of one interval (the regions the steps used): whether it acted on
     each step (``floor_acted_steps``), the region's outer edge on each step (``rho_floor_steps``, the domain's rho;
     None where it did not act), the number of switches on or off between consecutive steps (``n_floor_switches``) and
-    the range of the edge over the steps where it acted (``rho_floor_range_steps``, None where it never acted).
+    the range of the edge over the steps where it acted (``rho_floor_range_steps``, None where it never acted).  Also
+    the axis q of the plain steady state the region rule saw on each step (``q_axis_model_steady_steps``, in step
+    order with ``floor_acted_steps``) and at the end time (``q_axis_model_steady_end``); None where the rule gave none.
     Nothing reads it."""
     used = regions[:-1]
     acted = [bool(r["k"] > 0) for r in used]
@@ -905,7 +908,16 @@ def _step_switch_record(regions):
     on = [e for e in edges if e is not None]
     return dict(floor_acted_steps=acted, rho_floor_steps=edges,
                 n_floor_switches=int(sum(1 for a, b in zip(acted[:-1], acted[1:]) if a != b)),
-                rho_floor_range_steps=[min(on), max(on)] if on else None)
+                rho_floor_range_steps=[min(on), max(on)] if on else None,
+                q_axis_model_steady_steps=[_q_axis_seen(r) for r in used],
+                q_axis_model_steady_end=_q_axis_seen(regions[-1]) if regions else None)
+
+
+def _q_axis_seen(region):
+    """The axis q of the plain steady state the floor's region rule saw (``q_axis_model_steady`` of
+    :meth:`.sawtooth.ResistiveFloor.region_info`) as a float; None where the region carries none."""
+    v = region.get("q_axis_model_steady")
+    return None if v is None else float(v)
 
 
 def _step_branch_record(regions, q_floor):

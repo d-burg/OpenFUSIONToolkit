@@ -10,6 +10,9 @@ correction term, a filter fit at every later slice).
 * Covariance: the first-slice fit and every filter fit, absorbed or not, record the fit's own covariance under the
   single-slice record's key ``covariance`` (a square nested list in the order of ``free``); the series record is
   otherwise unchanged.
+* Per-step axis q: every interval records, per diffusion step, the axis q of the plain steady state the floor's region
+  rule saw (in step order with the per-step act and edge) and the one at the end time; their smallest distance from
+  the floor is the one already recorded; the series record is otherwise unchanged.
 """
 import numpy as np
 import pytest
@@ -81,3 +84,26 @@ def test_every_fit_records_its_covariance_in_the_single_slice_layout(monkeypatch
     ref = _series(monkeypatch, status, covariance=False)
     assert all(r["filter"]["covariance"] is None for r in ref["slices"][1:])
     assert repr(_without(out, {"covariance"})) == repr(_without(ref, {"covariance"}))
+
+
+# ============================================================== per-step axis q the floor's region rule saw
+NEW_STEP_KEYS = ("q_axis_model_steady_steps", "q_axis_model_steady_end")
+
+
+def test_every_step_records_the_steady_axis_q_the_region_rule_saw(monkeypatch):
+    """The interval of the switch test (the floor acts on the first steps and not on the last)."""
+    cfg = CF._cfg()
+    out, _, _ = CF._series(monkeypatch, cfg, CF.ST.IP_LOW_Q, CF.ETA, n=2, ips=[CF.ST.IP_LOW_Q, SD.IP0])
+    c = out["slices"][1]["core"]
+    qs, q_end = c["q_axis_model_steady_steps"], c["q_axis_model_steady_end"]
+    assert len(qs) == len(c["floor_acted_steps"]) == len(c["rho_floor_steps"]) == c["n_steps"] > 1
+    assert all(isinstance(q, float) and np.isfinite(q) for q in qs + [q_end])
+    assert c["floor_acted_steps"][0] and not c["floor_acted_steps"][-1]
+    assert min(abs(q - cfg.q_floor) for q in qs + [q_end]) == c["q_axis_model_steady_min_abs_dev_floor"]
+    # nothing else in the record changes: the record of the per-step floor without the new entries
+    base = SE._step_switch_record
+    monkeypatch.setattr(SE, "_step_switch_record",
+                        lambda regions: {k: v for k, v in base(regions).items() if k not in NEW_STEP_KEYS})
+    ref, _, _ = CF._series(monkeypatch, cfg, CF.ST.IP_LOW_Q, CF.ETA, n=2, ips=[CF.ST.IP_LOW_Q, SD.IP0])
+    assert not any(k in ref["slices"][1]["core"] for k in NEW_STEP_KEYS)
+    assert repr(_without(out, set(NEW_STEP_KEYS))) == repr(_without(ref, set()))

@@ -15,6 +15,9 @@ correction term, a filter fit at every later slice).
   the floor is the one already recorded; the series record is otherwise unchanged.
 * A filter fit that is not absorbed names its fitted values and chi^2 terms as not carried (``filter["not_carried"]``);
   an absorbed one does not; the series record is otherwise unchanged.
+* Axis-q record: the first-slice fit's and every filter fit's ``q_axis_uncertainty`` are in their series records,
+  and every slice states that of the fit made at it (or that there is none); the series record is otherwise
+  unchanged.
 """
 import numpy as np
 import pytest
@@ -134,3 +137,67 @@ def test_a_filter_fit_that_is_not_absorbed_names_its_values_as_not_carried(monke
     monkeypatch.setattr(SE, "_filter_absorb", absorb)
     ref = _series(monkeypatch, NOT_ABSORBED)
     assert repr(_without(out, {"not_carried"})) == repr(_without(ref, set()))
+
+
+# ============================================================== the axis-q record of every fit
+#: A stand-in for the fit's axis-q record (the fit itself is mocked here); its values mark the fit it came from.
+def _qa(fr, state_fn):
+    return dict(computed=True, q0=0.9 if state_fn is None else 1.1, q0_sigma=0.05, free=list(fr.free))
+
+
+class _PatchQ(_Patch):
+    """:class:`_Patch` whose fits also carry an axis-q record (``with_q``)."""
+
+    def __init__(self, mp, filter_status="converged", with_q=True):
+        super().__init__(mp, filter_status, True)
+        self.with_q = with_q
+
+    def setattr(self, target, name, value):
+        if name == "reconstruct" and self.with_q:
+            inner = value
+
+            def value(fm_, kin, src, cfg_, settings, state_fn=None, **kw):
+                fr = inner(fm_, kin, src, cfg_, settings, state_fn=state_fn, **kw)
+                fr.record["q_axis_uncertainty"] = _qa(fr, state_fn)
+                return fr
+        super().setattr(target, name, value)
+
+
+def _series_q(monkeypatch, status="converged", with_q=True, **kw):
+    return CF._series(_PatchQ(monkeypatch, status, with_q), CF._cfg(), SD.IP0, CF.ETA,
+                      refit=(CF.AMPS, 0.0, CF.ETA), n=3, **kw)[0]
+
+
+NEW_Q_KEYS = {"q_axis_uncertainty"}
+
+
+@pytest.mark.parametrize("status", ["converged", NOT_ABSORBED])
+def test_every_fit_and_slice_records_the_axis_q_record(monkeypatch, status):
+    """The first-slice fit's and every filter fit's axis-q record are in their series records; each slice states the
+    record of the fit made at it (``fit_role``), a filter fit that is not absorbed with the note that it is not the
+    slice's scored equilibrium; the series record is otherwise unchanged."""
+    out = _series_q(monkeypatch, status)
+    s0 = out["slices"][0]
+    assert s0["fit"]["q_axis_uncertainty"]["q0"] == 0.9
+    assert s0["q_axis_uncertainty"] == dict(s0["fit"]["q_axis_uncertainty"], fit_role="first-slice fit")
+    for rec in out["slices"][1:]:
+        f = rec["filter"]
+        assert f["q_axis_uncertainty"]["q0"] == 1.1 and f["q_axis_uncertainty"]["free"] == f["free"]
+        absorbed = status == "converged"
+        assert ("note" in f["q_axis_uncertainty"]) is (not absorbed)
+        if not absorbed:
+            assert f["q_axis_uncertainty"]["note"] == SE.Q_AXIS_UNCERTAINTY_NOT_ABSORBED
+        assert rec["q_axis_uncertainty"]["fit_role"] == ("filter fit (absorbed)" if absorbed else
+                                                         "filter fit (not absorbed)")
+        assert {k: v for k, v in rec["q_axis_uncertainty"].items() if k != "fit_role"} == f["q_axis_uncertainty"]
+    # a fit whose record holds none says so
+    ref = _series_q(monkeypatch, status, with_q=False)
+    assert ref["slices"][0]["fit"]["q_axis_uncertainty"]["computed"] is False
+    # nothing else in the record changes
+    assert repr(_without(out, NEW_Q_KEYS)) == repr(_without(ref, NEW_Q_KEYS))
+
+
+def test_a_slice_without_a_fit_says_there_is_no_axis_q_record():
+    assert SE._slice_q_axis_uncertainty(None, None) == dict(computed=False, reason=SE.Q_AXIS_UNCERTAINTY_NO_FIT)
+    assert SE._slice_q_axis_uncertainty(None, {"q_axis_uncertainty": None}) == dict(
+        computed=False, reason=SE.Q_AXIS_UNCERTAINTY_NO_FIT)

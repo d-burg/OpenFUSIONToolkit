@@ -260,7 +260,8 @@ def test_staged_on_failure_records_the_direct_fits_own_result(monkeypatch, max_i
     assert d["free"] == list(cold.free) and d["theta"] == cold.theta.tolist()
     assert repr(d["sigma"]) == repr(cold.sigma.tolist()) and repr(d["covariance"]) == repr(cold.covariance.tolist())
     assert repr(d["params"]) == repr(cold.params) and repr(d["chi2"]) == repr(cold.chi2)
-    assert set(d) == DIRECT_BASE_KEYS | {"free", "theta", "sigma", "covariance", "params", "chi2"}
+    assert set(d) == DIRECT_BASE_KEYS | {"free", "theta", "sigma", "covariance", "params", "chi2", "q_axis_uncertainty"}
+    assert repr(d["q_axis_uncertainty"]) == repr(cold.record.get("q_axis_uncertainty"))
     assert d["status"] == cold.status and d["objective"] == cold.chi2["objective"]
     assert d["data"] == cold.chi2.get("data") and d["prior"] == cold.chi2.get("prior")
     if max_iter is None:

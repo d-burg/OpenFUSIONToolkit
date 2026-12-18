@@ -2392,8 +2392,9 @@ def _staged_on_failure(fm, chain, given, st, params0, start, initial_profiles, l
 
 def _direct_fit_record(fr):
     """RECORD of a fit's own result in the layout of the single-slice record: ``free``, ``theta``, ``sigma``,
-    ``covariance`` (square, in the order of ``free``), ``params`` (the full parameters) and ``chi2`` (every term); an
-    entry the fit does not carry is None.  Nothing reads it."""
+    ``covariance`` (square, in the order of ``free``), ``params`` (the full parameters), ``chi2`` (every term) and
+    ``q_axis_uncertainty`` (the fit's axis-q record, :func:`q_axis_uncertainty_record`); an entry the fit does not
+    carry is None.  Nothing reads it."""
     def arr(name):
         v = getattr(fr, name, None)
         return None if v is None else np.asarray(v, float).tolist()
@@ -2402,7 +2403,8 @@ def _direct_fit_record(fr):
     chi = getattr(fr, "chi2", None)
     return dict(free=None if free is None else list(free), theta=arr("theta"), sigma=arr("sigma"),
                 covariance=arr("covariance"), params=None if params is None else dict(params),
-                chi2=None if chi is None else dict(chi))
+                chi2=None if chi is None else dict(chi),
+                q_axis_uncertainty=(getattr(fr, "record", None) or {}).get("q_axis_uncertainty"))
 
 
 def _staged_core_start(fm, chain, st, params0, start, initial_profiles, label):

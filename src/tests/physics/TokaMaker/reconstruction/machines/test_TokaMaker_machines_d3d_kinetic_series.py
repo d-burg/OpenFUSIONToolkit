@@ -570,3 +570,28 @@ def test_series_refuses_model_options_another_core_treatment_than_its_own(tmp_pa
                            model_options=dict(core_relaxation="none"), series_settings=S.SeriesSettings(sawtooth="off"),
                            **ins)
     assert cap["settings"].sawtooth == "off" and cap["model_settings"].core_relaxation == "none"
+
+
+def test_series_slice_record_states_the_axis_q_record_of_the_fit_made_at_the_slice(tmp_path):
+    '''A series slice's record.json states at its top level the slice's axis-q record (``q_axis_uncertainty``, the
+    series record's own: that of the fit made at the slice, or why there is none), as the slice's series record
+    states it.'''
+    from OpenFUSIONToolkit.TokaMaker.reconstruction import kinetic_slice_result
+    KF = d3d.kinetic_fit
+    K = dict(KF.resolve_settings({})[0], write_pfile=False)
+    gs = SimpleNamespace(trace_surf=lambda psi: np.zeros((4, 2)), get_stats=lambda li_normalization=None: {})
+    fm = SimpleNamespace(snapshot=lambda: {}, rows_record=dict(orientation={}), F0=1.0, gs=gs)
+    recon = SimpleNamespace(forward_model=fm, gs=gs)
+    setup = dict(export={}, settings_in=dict(forward=dict(f=1), fit=FitSettings().as_dict(), model=dict(m=1)))
+    cases = ((0, dict(computed=True, q0=0.93, q0_sigma=0.04, fit_role="first-slice fit")),
+             (1, dict(computed=False, reason="no fit at this slice")))
+    for k, qa in cases:
+        d = tmp_path / f"t{k}"
+        d.mkdir()
+        o = dict(dir=str(d), time_s=2.5 + k, input_time_s=2.5 + k, setup=SimpleNamespace(record=setup))
+        KF._series_slice_outputs(k, dict(status="consistent", q_axis_uncertainty=qa),
+                                 SimpleNamespace(converged=False, solve=None), recon, None, o, {}, K,
+                                 dict(export_mesh=None, mesh=None), "converged", True, lambda g: {},
+                                 kinetic_slice_result)
+        rec = json.load(open(d / "record.json"))
+        assert rec["q_axis_uncertainty"] == qa and rec["series"]["record"]["q_axis_uncertainty"] == qa

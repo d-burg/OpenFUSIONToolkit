@@ -2526,6 +2526,8 @@ def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_se
     R = res.record
     rec.update(free=list(res.free), theta=res.theta, sigma=res.sigma, params=res.params, covariance=res.covariance,
                chi2=res.chi2, fit_record=R, q_axis=R.get("q_axis"),
+               # the axis q's linearized uncertainty from the final Jacobian (the fit's record; a record only)
+               q_axis_uncertainty=R.get("q_axis_uncertainty"),
                # a boundary move dropped for a solver reason, not on the data (the fit's flag; a record only)
                anchor_move_dropped_solver=(R.get("flags") or {}).get("anchor_move_dropped_solver"))
     rec["mse_sigma_rescore"] = _mse_sigma_rescore(data, t, tree, R, efit_er)
@@ -3001,6 +3003,8 @@ def _series_slice_outputs(k, srec, res, recon, env, o, inp, K, kw, write_gfile, 
     rs.pop("status", None)
     rs["series"] = dict(index=k, time_s=o["time_s"], input_time_s=o["input_time_s"], record=srec)
     rs["settings_in"] = dict(rs.get("settings_in") or {}, **_series_slice_fit_settings(srec))
+    # the axis q's linearized uncertainty of the fit made at the slice, or why there is none (a record only)
+    rs["q_axis_uncertainty"] = srec.get("q_axis_uncertainty")
     converged = bool(res is not None and res.converged)
     status = srec.get("status")
     snap = fm.snapshot()

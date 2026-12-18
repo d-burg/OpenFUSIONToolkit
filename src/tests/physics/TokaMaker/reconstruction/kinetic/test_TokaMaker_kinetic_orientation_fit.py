@@ -40,8 +40,8 @@ The same slice repeated at three times (:data:`SERIES_TIMES`, same measured valu
 (``run(..., mode='series')``, series defaults: first-slice fit, a filter fit at every later slice, the steady-state
 check at every slice) with each of the four sign combinations, measurements present at every slice.  Checked: (d) every
 series completes, every slice is scored and its steady-state check scored the MSE chords; (e) per slice the status,
-passes, solves, chi^2, |q| on axis, carried state, first-slice and filter fits and steady-state check are the same, bit
-for bit, as with Ip > 0 and B_T > 0 (the steady-state check's q_0 as |q_0|); (f) the measured and fitted Ip and the
+passes, solves, chi^2, |q| on axis, carried state, first-slice and filter fits, the axis-q records of the fits and the
+slice (|q0|) and steady-state check are the same, bit for bit, as with Ip > 0 and B_T > 0 (the steady-state check's q_0 as |q_0|); (f) the measured and fitted Ip and the
 lab loop voltage carry sign(Ip), and the steady-state check's q_0, the solver's signed q, carries sign(B_T).  A series
 that scores the solver's (positive-current) equilibrium without the forward model's orientation map ends after the
 first slice for Ip < 0.
@@ -266,6 +266,9 @@ def series_child(out, sip, sbt):
                     q0_axis=r.get("q0_axis"), state_psi=r.get("state_psi"),
                     fit={k: fit.get(k) for k in ("status", "free", "theta", "sigma", "chi2")},
                     filter={k: filt.get(k) for k in ("status", "absorbed", "free", "theta", "sigma")},
+                    q_axis_uncertainty=_qau(r.get("q_axis_uncertainty")),
+                    fit_q_axis_uncertainty=_qau(fit.get("q_axis_uncertainty")),
+                    filter_q_axis_uncertainty=_qau(filt.get("q_axis_uncertainty")),
                     steady_state_check={k: ssc.get(k) for k in ("computed", "reason", "status", "own", "steady_state",
                                                                 "l_i", "q_0", "q_0_abs", "parameters",
                                                                 "n_solves")}))),
@@ -381,7 +384,12 @@ def test_series_completes_and_scores_every_slice(series_results, signs):
         ssc = inv["steady_state_check"]
         assert ssc["computed"] is True, (signs, k, ssc["reason"])
         assert ssc["own"]["all"]["n"] > 0, (signs, k)
+        # every slice states the axis-q record of the fit made at it (|q0|, positive where computed)
+        qa = inv["q_axis_uncertainty"]
+        assert isinstance(qa, dict), (signs, k)
+        assert qa["computed"] is not True or float.fromhex(qa["q0"]) > 0, (signs, k)
     assert sr["slices"][0]["invariant"]["fit"]["status"] in ("converged", "converged_within_noise")
+    assert sr["slices"][0]["invariant"]["q_axis_uncertainty"]["computed"] is True
 
 
 @pytest.mark.parametrize("signs", SIGNS[1:])

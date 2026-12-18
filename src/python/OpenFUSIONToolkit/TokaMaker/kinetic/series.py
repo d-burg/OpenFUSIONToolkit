@@ -1116,6 +1116,31 @@ def _covariance_record(fr):
     return None if cov is None else np.asarray(cov, float).tolist()
 
 
+#: Reason of a slice's ``q_axis_uncertainty`` record where no fit was made at the slice.
+Q_AXIS_UNCERTAINTY_NO_FIT = ("no fit at this slice (the evolved, unfitted prediction or the given starting state): no "
+                             "final Jacobian, so no axis-q uncertainty")
+#: Note of a filter fit's ``q_axis_uncertainty`` record when the fit is not absorbed.
+Q_AXIS_UNCERTAINTY_NOT_ABSORBED = ("the filter fit is not absorbed: this record is of the fit's own last center, not of "
+                                   "the slice's scored equilibrium (the evolved, unfitted prediction)")
+
+
+def _q_axis_uncertainty_of(fr):
+    """RECORD: the fit's axis-q record (:func:`.fit.q_axis_uncertainty_record`), or a record that says it is absent."""
+    q = (getattr(fr, "record", None) or {}).get("q_axis_uncertainty")
+    return q if q is not None else dict(computed=False, reason="the fit's record holds no axis-q record")
+
+
+def _slice_q_axis_uncertainty(fit_rec, filt_rec):
+    """RECORD: the slice's axis-q record (``q_axis_uncertainty``): that of the fit made at the slice (the first-slice
+    fit, else the filter fit, with ``fit_role``), else :data:`Q_AXIS_UNCERTAINTY_NO_FIT`."""
+    if isinstance(fit_rec, dict) and fit_rec.get("q_axis_uncertainty") is not None:
+        return dict(fit_rec["q_axis_uncertainty"], fit_role="first-slice fit")
+    if isinstance(filt_rec, dict) and filt_rec.get("q_axis_uncertainty") is not None:
+        return dict(filt_rec["q_axis_uncertainty"],
+                    fit_role="filter fit (" + ("absorbed" if filt_rec.get("absorbed") else "not absorbed") + ")")
+    return dict(computed=False, reason=Q_AXIS_UNCERTAINTY_NO_FIT)
+
+
 def _slice_record(fm, res, sl, label, extra=None):
     """Distilled record of one solved slice (no measured values)."""
     ms = sl.measurements
@@ -1373,7 +1398,7 @@ def _run_series(fm, slices, cfg, settings=None, start_psi=None, initial_profiles
                 label=sl0.label, time=sl0.time, status=REFUSED_FIRST_SLICE_RAMP_HELD, fit_status=fr.status,
                 n_solves=fm.n_solves - n0, reason=str(err),
                 fit=dict(status=fr.status, free=list(fr.free), theta=fr.theta.tolist(), sigma=fr.sigma.tolist(),
-                         covariance=_covariance_record(fr),
+                         covariance=_covariance_record(fr), q_axis_uncertainty=_q_axis_uncertainty_of(fr),
                          prior={n: fr.record["specs"].get(n, {}).get("prior") for n in fr.free}, chi2=fr.chi2,
                          params=fr.params, n_solves=fr.record.get("n_solves"), wall_s=fr.record.get("wall_s"),
                          iterations=len(fr.record.get("iterations") or ()),
@@ -1414,7 +1439,7 @@ def _run_series(fm, slices, cfg, settings=None, start_psi=None, initial_profiles
             out["initial_fit_nonconverged_start"] = dict(status=fr.status, policy=s.initial_fit_nonconverged,
                                                          note=start_note)
         fitrec = dict(status=fr.status, start_label=start_note, free=list(fr.free), theta=fr.theta.tolist(), sigma=fr.sigma.tolist(),
-                      covariance=_covariance_record(fr),
+                      covariance=_covariance_record(fr), q_axis_uncertainty=_q_axis_uncertainty_of(fr),
                       prior={n: fr.record["specs"].get(n, {}).get("prior") for n in fr.free}, chi2=fr.chi2,
                       n_solves=fr.record["n_solves"], wall_s=fr.record["wall_s"],
                       iterations=len(fr.record["iterations"]), stopping=fr.record.get("final_stopping_tests"),
@@ -1465,7 +1490,8 @@ def _run_series(fm, slices, cfg, settings=None, start_psi=None, initial_profiles
                                                         wall_total_s=round(time.perf_counter() - t0, 2),
                                                         vacuum_F0=f0rec0, correction_core_effect=cce0,
                                                         floor_branch_record=branch0,
-                                                        ip_fitted=bool(fitrec and "ip_rel" in fitrec["free"])))
+                                                        ip_fitted=bool(fitrec and "ip_rel" in fitrec["free"]),
+                                                        q_axis_uncertainty=_slice_q_axis_uncertainty(fitrec, None)))
     rec0.update(_eta_slice_record(None, fitrec, res0.assembly if res0.converged else None, _eta_of(params0),
                                   "first-slice fit"))
     # the pressure factor over the series (module docstring, "Pressure factor in a series"): fitted per slice, or
@@ -1674,7 +1700,8 @@ def _run_series(fm, slices, cfg, settings=None, start_psi=None, initial_profiles
                      crashes=crash_rec if res.converged else [],
                      filter=filt, vacuum_F0=f0rec,
                      correction_core_effect=cce, wall_total_s=round(time.perf_counter() - tk0, 2),
-                     floor_branch_record=_branch_record(blog, res, (filt or {}).get("floor_branch_record")))
+                     floor_branch_record=_branch_record(blog, res, (filt or {}).get("floor_branch_record")),
+                     q_axis_uncertainty=_slice_q_axis_uncertainty(None, filt))
         st_next = st_amps
         eta_next = eta_carry
         if res.converged and filt and filt.get("absorbed"):
@@ -2183,7 +2210,7 @@ def _filter_absorb(fm, sl, cfg, s, state_fn, fr, pred, holder):
     stale = holder.get("end")       # advanced by the LAST solve of the fit (a column, a trial or the center)
     c = fr.record.get("center")
     filt = dict(status=fr.status, absorbed=False, free=list(fr.free), theta=fr.theta.tolist(), sigma=fr.sigma.tolist(),
-                covariance=_covariance_record(fr),
+                covariance=_covariance_record(fr), q_axis_uncertainty=_q_axis_uncertainty_of(fr),
                 ip_fit=fr.record.get("ip_fit"), flux_offset=(fr.chi2 or {}).get("flux_offset"),
                 prior={n: fr.record["specs"].get(n, {}).get("prior") for n in fr.free}, chi2=fr.chi2,
                 n_solves=fr.record["n_solves"], wall_s=fr.record["wall_s"],
@@ -2209,6 +2236,7 @@ def _filter_absorb(fm, sl, cfg, s, state_fn, fr, pred, holder):
                         "unfitted equilibrium is scored and its state carried")
         filt["not_carried"] = dict(entries=[k for k in FILTER_NOT_CARRIED_ENTRIES if k in filt],
                                    rule=FILTER_NOT_CARRIED_RULE)
+        filt["q_axis_uncertainty"] = dict(filt["q_axis_uncertainty"], note=Q_AXIS_UNCERTAINTY_NOT_ABSORBED)
         return filt, pred["res"]
     res = c["res"]
     fm.restore(c["snap"])

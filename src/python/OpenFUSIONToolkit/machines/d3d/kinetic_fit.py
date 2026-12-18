@@ -180,26 +180,61 @@ SNAP_TERMINATOR_KEY = "snap_terminator_appended"
 _SNAP_TERMINATOR_MARK = "SNAP_TERMINATOR_APPENDED"
 
 # The snap edit, run on the login host (and by the tests here): the run's snap namelist with ``write_kfile`` on and
-# the MSE E_r switches set, inserted before the namelist's closing '/'.  A stored namelist with no terminator at all
-# (no '/', no '&end' or '$end') first gets '/' appended on its own line; the snap step then prints
-# SNAP_TERMINATOR_APPENDED, which the generation's record keeps.
+# the MSE E_r switches set, inserted before the terminator of the &efitin GROUP: the first '/' after '&efitin' that is
+# outside a quoted string ('...' or "...", a doubled quote inside one) and outside a '!' comment, or an old-style
+# '&end' / '$end' (any case) found the same way, whichever comes first.  Text before the group and after its
+# terminator (another group, comments) is left as stored; the lines that set a switch are removed inside the group
+# only.  Refused (SystemExit, never a silent placement): no &efitin group; another group ('&name' or '$name') starting
+# before the group's terminator; a quoted string of the group not closed.  A stored group with no terminator at all
+# first gets '/' appended on its own line; the snap step then prints SNAP_TERMINATOR_APPENDED, which the generation's
+# record keeps.
 _SNAP_EDIT = r'''
+def snap_terminator(s):
+    """(start of the &efitin group, index of its terminator or None when it has none)"""
+    g = s.lower().find("&efitin")
+    if g < 0:
+        raise SystemExit("snap namelist: no &efitin group: %r" % s[:120])
+    i, n, q = g + len("&efitin"), len(s), None
+    while i < n:
+        c = s[i]
+        if q is not None:
+            if c == q and i + 1 < n and s[i + 1] == q:
+                i += 2
+                continue
+            if c == q:
+                q = None
+        elif c == "'" or c == '"':
+            q = c
+        elif c == "!":
+            j = s.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        elif c == "/" or re.match(r"(?i)[&$]end\b", s[i:i + 5]):
+            return g, i
+        elif re.match(r"[&$][A-Za-z_]", s[i:i + 2]):
+            raise SystemExit("snap namelist: another group (%r) starts before the &efitin group's terminator"
+                             % s[i:i + 20])
+        i += 1
+    if q is not None:
+        raise SystemExit("snap namelist: a quoted string in the &efitin group is not closed")
+    return g, None
+
+
 def snap_unterminated(s):
-    return "&efitin" in s.lower() and "/" not in s and re.search(r"(?i)[&$]end\b", s) is None
+    return "&efitin" in s.lower() and snap_terminator(s)[1] is None
 
 
 def edit_snap(s, usecer, certree):
-    if "&efitin" not in s.lower():
-        raise SystemExit("snap namelist: no &efitin group: %r" % s[:120])
-    if snap_unterminated(s):
+    g, t = snap_terminator(s)
+    if t is None:
         s = s + ("" if s.endswith("\n") else "\n") + "/\n"
-    s = re.sub(r"(?im)^\s*(mse_usecer|mse_certree|mse_use_cer330|mse_use_cer210|write_kfile)\s*=.*\n", "", s)
+        g, t = snap_terminator(s)
+    body = re.sub(r"(?im)^\s*(mse_usecer|mse_certree|mse_use_cer330|mse_use_cer210|write_kfile)\s*=.*\n", "",
+                  s[g:t])
+    s, t = s[:g] + body + s[t:], g + len(body)
     add = (" write_kfile = .true.\n mse_usecer = %d\n mse_certree = %d\n mse_use_cer330 = 0\n"
            " mse_use_cer210 = 0\n" % (usecer, certree))
-    i = s.rfind("/")
-    if i < 0:
-        raise SystemExit("snap namelist: no closing '/'")
-    return s[:i] + add + s[i:]
+    return s[:t] + add + s[t:]
 '''
 
 # The snap step, run on the login host with the user's Python and MDSplus.  argv: server, tree, discharge, output
@@ -225,10 +260,13 @@ def edit_snap_namelist(text, mse_usecer=MSE_USECER_DEFAULT, mse_certree=MSE_CERT
     '''The snap namelist ``text`` of an EFIT run as the k-file generation writes it: every line that sets one of
     :data:`SNAP_SWITCHES` removed, then ``write_kfile = .true.``, ``mse_usecer``, ``mse_certree``,
     ``mse_use_cer330 = 0`` and ``mse_use_cer210 = 0`` inserted before the closing ``/`` (the same code runs on the
-    login host).  A namelist with an ``&efitin`` group and no terminator at all (no ``/``, no ``&end`` or ``$end``
-    in any case) first gets ``/`` appended on its own line after its last line (nothing else changes; the
-    generation records it, :data:`SNAP_TERMINATOR_KEY`).  Refused (``SystemExit``) without an ``&efitin`` group, or
-    with an old-style terminator and no ``/``.'''
+    login host) -- the terminator of the ``&efitin`` group itself: the first ``/`` after ``&efitin`` outside quoted
+    strings and ``!`` comments, or an old-style ``&end`` / ``$end`` (any case) found the same way; text before the
+    group and after its terminator is left as stored, and the switch lines are removed inside the group only.  A
+    group with no terminator at all first gets ``/`` appended on its own line after the last line (nothing else
+    changes; the generation records it, :data:`SNAP_TERMINATOR_KEY`).  Refused (``SystemExit``) without an
+    ``&efitin`` group, with another group starting before the group's terminator, with a quoted string of the group
+    not closed, or with a switch still set in the group after its lines are removed.'''
     ns = {"re": re}
     exec(_SNAP_EDIT, ns)
     return ns["edit_snap"](str(text), int(mse_usecer), int(mse_certree))

@@ -331,8 +331,8 @@ def test_snap_namelist_edit():
     assert " mse_usecer = 1" in d3d.edit_snap_namelist(SNAP, mse_usecer=1).splitlines()
     with pytest.raises(SystemExit, match="no &efitin"):
         d3d.edit_snap_namelist("&in1\n /\n")
-    with pytest.raises(SystemExit, match="no closing"):          # an old-style terminator and no '/': as before
-        d3d.edit_snap_namelist(" &efitin\n  a=1\n &end\n")
+    # an old-style terminator: the switches before it, inside the group
+    assert d3d.edit_snap_namelist(" &efitin\n  a=1\n &end\n") == " &efitin\n  a=1\n " + _SNAP_ADD + "&end\n"
 
 
 #: A stored snap namelist with no terminator at all: the group opens and the text ends after its last assignment
@@ -408,9 +408,9 @@ def test_snap_namelist_without_terminator_gets_one():
 
 
 def test_snap_namelist_terminated_unchanged(tmp_path):
-    '''A namelist that has a terminator is edited bitwise as before the repair existed; old-style terminators
-    without '/' and texts without &efitin are refused as before; the login host's snap step and the local twin give
-    the same text on every case, and the snap step says it appended a terminator only for the unterminated one.'''
+    '''A namelist that has a terminator is edited bitwise as before the repair existed; texts without &efitin are
+    refused as before; the login host's snap step and the local twin give the same text on every case, and the snap
+    step says it appended a terminator only for the unterminated one.'''
     ns = {"re": re}
     exec(_SNAP_EDIT_BEFORE, ns)
     terminated = [SNAP, SNAP.replace(" /\n", "/"), SNAP_UNTERMINATED + "\n /\n", SNAP_UNTERMINATED + " /",
@@ -422,13 +422,69 @@ def test_snap_namelist_terminated_unchanged(tmp_path):
             assert _remote_snap(tmp_path, text, usecer, certree) == (out, "SNAP_DONE\n")
     out = d3d.edit_snap_namelist(SNAP_UNTERMINATED)
     assert _remote_snap(tmp_path, SNAP_UNTERMINATED) == (out, "SNAP_TERMINATOR_APPENDED\nSNAP_DONE\n")
-    for text, why in ((SNAP_UNTERMINATED + "\n &end\n", "no closing"), (SNAP_UNTERMINATED + "\n $END\n", "no closing"),
-                      (SNAP_UNTERMINATED + "\n &End", "no closing"), ("&in1\n a=1\n", "no &efitin"),
-                      ("&in1\n a=1\n /\n", "no &efitin")):
+    for text, why in (("&in1\n a=1\n", "no &efitin"), ("&in1\n a=1\n /\n", "no &efitin")):
         with pytest.raises(SystemExit, match=why):
             d3d.edit_snap_namelist(text)
         with pytest.raises(SystemExit, match=why):
             ns["edit_snap"](text, 0, 1)
+        e = _remote_snap(tmp_path, text)
+        assert isinstance(e, SystemExit) and why in str(e)
+
+
+#: What the snap edit inserts before the group's terminator (mse_usecer 0, mse_certree 1).
+_SNAP_ADD = (" write_kfile = .true.\n mse_usecer = 0\n mse_certree = 1\n mse_use_cer330 = 0\n"
+             " mse_use_cer210 = 0\n")
+#: The group of SNAP without its terminator and with the switch lines it sets removed (what the edit keeps).
+_SNAP_KEPT = " &efitin\n  scrape=0.04      nextra=2\n  fwtsi = 3*1.0\n  keecur=0\n  iout=4\n "
+
+
+def test_snap_namelist_edit_finds_the_terminator_of_the_group(tmp_path):
+    '''The switches go before the terminator of the &efitin group itself -- its first '/' outside quoted strings and
+    '!' comments, or an old-style '&end' / '$end' -- never before a '/' inside a string value, inside a comment, or
+    after the group (a second group, a trailing comment); text before the group and after its terminator is left as
+    stored, switch lines there included.  The login host's snap step and the local twin give the same text.'''
+    ns = {"re": re}
+    exec(_SNAP_EDIT_BEFORE, ns)
+    S = SNAP[:-len("/\n")]                       # the group up to its terminator ('/' on the last line)
+    head = "! snap namelist of run a/b\n write_kfile = .false.\n"
+    cases = [  # (stored text, edited text)
+        (S.replace("keecur=0", "title='a/b'") + "/\n &other x=1 /\n",
+         _SNAP_KEPT.replace("keecur=0", "title='a/b'") + _SNAP_ADD + "/\n &other x=1 /\n"),
+        (S + "/\n! trailing comment a/b\n", _SNAP_KEPT + _SNAP_ADD + "/\n! trailing comment a/b\n"),
+        (S + "/\n &other\n  write_kfile = .false.\n /\n",
+         _SNAP_KEPT + _SNAP_ADD + "/\n &other\n  write_kfile = .false.\n /\n"),
+        (S.replace("keecur=0", "keecur=0  ! a/b") + "/\n",
+         _SNAP_KEPT.replace("keecur=0", "keecur=0  ! a/b") + _SNAP_ADD + "/\n"),
+        (S.replace("keecur=0", "title='it''s a/b'") + "/\n",
+         _SNAP_KEPT.replace("keecur=0", "title='it''s a/b'") + _SNAP_ADD + "/\n"),
+        (S.replace("keecur=0", 'title="a/b"') + "/\n", _SNAP_KEPT.replace("keecur=0", 'title="a/b"') + _SNAP_ADD + "/\n"),
+        (head + S + "/\n", head + _SNAP_KEPT + _SNAP_ADD + "/\n"),
+        (S + "&end\n", _SNAP_KEPT + _SNAP_ADD + "&end\n"),
+        (S + "$END\n &other x='a/b' /\n", _SNAP_KEPT + _SNAP_ADD + "$END\n &other x='a/b' /\n"),
+        (S + "&End", _SNAP_KEPT + _SNAP_ADD + "&End"),
+    ]
+    # a '/' inside a comment or a string of the group before its terminator: the edit before this rule was right
+    # there (its last '/' was the terminator) and still gives the same text
+    same_before = (3, 4, 5)
+    for k, (text, want) in enumerate(cases):
+        out = d3d.edit_snap_namelist(text)
+        assert out == want
+        assert _remote_snap(tmp_path, text) == (out, "SNAP_DONE\n")
+        try:
+            before = ns["edit_snap"](text, 0, 1)
+        except SystemExit:
+            before = None
+        assert (before == want) == (k in same_before)   # otherwise misplaced or refused before
+    # a group with no terminator at all whose only '/' is inside a string value: the terminator appended (recorded)
+    text = S.replace("keecur=0", "title='a/b'").rstrip(" ")
+    out = d3d.edit_snap_namelist(text)
+    assert out == _SNAP_KEPT.replace("keecur=0", "title='a/b'").rstrip(" ") + _SNAP_ADD + "/\n"
+    assert _remote_snap(tmp_path, text) == (out, "SNAP_TERMINATOR_APPENDED\nSNAP_DONE\n")
+    # never a silent placement: another group before the group's terminator, an unclosed string
+    for text, why in ((S.rstrip(" ") + " &other x=1 /\n", "another group"),
+                      (S.replace("keecur=0", "title='a/b") + "/\n", "not closed")):
+        with pytest.raises(SystemExit, match=why):
+            d3d.edit_snap_namelist(text)
         e = _remote_snap(tmp_path, text)
         assert isinstance(e, SystemExit) and why in str(e)
 

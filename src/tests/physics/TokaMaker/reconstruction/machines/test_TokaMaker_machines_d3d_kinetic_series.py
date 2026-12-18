@@ -550,3 +550,23 @@ def test_series_takes_the_model_options_and_records_them(tmp_path, device, monke
     with pytest.raises(d3d.KineticOverrideRefused, match="contradicts"):
         d3d.fit_kinetic_slice(path, TIMES[0], setup_only=True, floor_edge="smooth",
                               model_options=dict(floor_edge="sharp"), **ins)
+
+
+def test_series_refuses_model_options_another_core_treatment_than_its_own(tmp_path, device, monkeypatch):
+    '''model_options that contradict the series' own core treatment (SeriesSettings.sawtooth) are refused before the
+    solver environment and the reconstruction are made: core_relaxation 'none' in a series with the q floor, a q floor
+    value in a series without it.  The consistent pair (sawtooth 'off' with core_relaxation 'none') runs.'''
+    path = _fetch(tmp_path, device)
+    ins = kf.inputs(tmp_path)
+    cap = _fake_series(monkeypatch)
+    for k, (opts, st, msg) in enumerate((
+            (dict(core_relaxation="none"), None, r"core_relaxation='none' is refused.*SeriesSettings\.sawtooth"),
+            (dict(q_floor=1.05), S.SeriesSettings(sawtooth="off"), r"q_floor=1\.05 are options of the q floor"))):
+        with pytest.raises(ValueError, match=msg):
+            d3d.fit_kinetic_series(path, TIMES, out_dir=str(tmp_path / f"r{k}"), label="L", model_options=opts,
+                                   series_settings=st, **ins)
+        assert cap == {}            # no solver environment, no reconstruction, no run
+    d3d.fit_kinetic_series(path, TIMES, out_dir=str(tmp_path / "ok"), label="L",
+                           model_options=dict(core_relaxation="none"), series_settings=S.SeriesSettings(sawtooth="off"),
+                           **ins)
+    assert cap["settings"].sawtooth == "off" and cap["model_settings"].core_relaxation == "none"

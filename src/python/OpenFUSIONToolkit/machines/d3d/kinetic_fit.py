@@ -2924,6 +2924,10 @@ def _run_series(discharge_file, case, times, input_times, root, keep, K, fe_rec,
         data.append(d)
     if setup_only:
         return finish("setup_only", slices=[dict(e, setup=fs) for e, fs in zip(entries, setups)])
+    # the model settings a series does not take (its own check, made again when the series starts) refuse the run here,
+    # before the solver environment and the reconstruction are made
+    from OpenFUSIONToolkit.TokaMaker.kinetic import series as kinetic_series
+    kinetic_series.check_series_model_settings(recon0.model_settings, s)
     env = _series_env(oft_env, K)
     # the reconstruction states the first-slice fit's settings in effect (series_settings.initial_fit, with the first
     # slice's measured rate where the ramp-up rule takes it); the series run takes them from series_settings

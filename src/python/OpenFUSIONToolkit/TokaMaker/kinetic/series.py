@@ -276,6 +276,13 @@ MAGNETIC_GROUPS = ("flux_loop", "bpol_probe")
 SAWTOOTH_MODES = ("q_floor", "crash_times", "off")
 #: The first slice's ``CurrentModelSettings.core_relaxation`` under each series mode.
 FIRST_SLICE_CORE = dict(q_floor="q_floor", crash_times="none", off="none")
+#: The default of ``CurrentModelSettings.core_relaxation`` (the one value that is not refused when it differs from the
+#: series' own core treatment: a series without the q floor takes the default model settings).
+CORE_RELAXATION_DEFAULT = "q_floor"
+#: Why a core treatment of the model settings other than the series' own is refused (check_series_model_settings).
+CORE_RELAXATION_SERIES_REFUSAL = (
+    "a series sets its core treatment from SeriesSettings.sawtooth (FIRST_SLICE_CORE) on every slice and steady "
+    "state; choose it there (sawtooth 'off' for no core treatment) and leave core_relaxation at the series' own value")
 #: The ramp-up rule in a series (:attr:`.fit.FitSettings.ramp_rule`): the first slice follows the single-slice rule; a
 #: later slice never applies it (the series evolves the current itself), so the filter fit runs with "off".
 RAMP_LATER_SLICES = _fit.SUPPLIED_STATE_RAMP_NOTE
@@ -1189,14 +1196,23 @@ def check_series_model_settings(cfg, s=None):
     :data:`.current_model.SUPPLIED_STATE_MODEL_DEFAULTS` (core_radius) other than its default (NotImplementedError,
     :data:`SERIES_NOT_CARRIED`); and, with the series settings ``s`` given, the q floor's options
     (:data:`FLOOR_OPTION_DEFAULTS`, floor_during_ramp) other than their defaults when the series has no q floor
-    (``sawtooth`` other than "q_floor"; ValueError).  Called when a series starts (:func:`run_series`), before any solve
-    and before the first slice's core setting is derived from ``cfg``."""
+    (``sawtooth`` other than "q_floor"; ValueError), ``q_floor`` included; and a core treatment
+    (``core_relaxation``) other than the series' own (:data:`FIRST_SLICE_CORE`, set by ``SeriesSettings.sawtooth``)
+    unless it is the setting's default (ValueError; :data:`CORE_RELAXATION_SERIES_REFUSAL`).  Called when a series
+    starts (:func:`run_series`), before any solve and before the first slice's core setting is derived from ``cfg``."""
     bad = _cm.supplied_state_settings_refused(cfg)
     if bad:
         raise NotImplementedError("the current-model settings " + ", ".join(bad) + " are refused in a series: "
                                   + SERIES_NOT_CARRIED)
+    if s is not None:
+        core = getattr(cfg, "core_relaxation", CORE_RELAXATION_DEFAULT)
+        if core != FIRST_SLICE_CORE[s.sawtooth] and core != CORE_RELAXATION_DEFAULT:
+            raise ValueError(f"the current-model setting core_relaxation={core!r} is refused in a series with "
+                             f"sawtooth={s.sawtooth!r}: " + CORE_RELAXATION_SERIES_REFUSAL)
     if s is not None and s.sawtooth != "q_floor":
         opts = [f"{k}={v!r}" for k, v in floor_settings_record(cfg).items()]
+        if float(getattr(cfg, "q_floor", _saw.DEFAULT_Q_FLOOR)) != float(_saw.DEFAULT_Q_FLOOR):
+            opts.append(f"q_floor={cfg.q_floor!r}")
         if getattr(cfg, "floor_during_ramp", "apply") != "apply":
             opts.append(f"floor_during_ramp={cfg.floor_during_ramp!r}")
         if opts:

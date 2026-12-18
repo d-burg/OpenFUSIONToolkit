@@ -1209,6 +1209,63 @@ def test_bound_on_kept_moves_along_a_carried_chain(monkeypatch):
     assert calls[1]["follow"] is False                                   # nothing left: the carried target, no moves
 
 
+def _filter_moving_the_target(monkeypatch, status, carried):
+    """One filter fit through ``_filter_carried`` -> ``_filter_slice`` -> ``_filter_absorb`` (no re-test) whose
+    stand-in fit keeps one move of the anchor target and changes the solver's state and probe correction, ending
+    ``status`` with a center when the status is an accepted one; the target before the fit is a carried (moved) one
+    when ``carried``, else the slice's reference boundary."""
+    fm = _AnchorFM()
+    fm.n_solves = 0
+    if not carried:
+        fm.target = fm.reference_boundary.copy()
+    before = fm.anchor_target()
+    names = ["a_corr_0"]
+
+    def reconstruct(fm_, kin, src, cfg, settings, params0=None, start=None, label="", state_fn=None, **kw):
+        fm_.set_anchor_target(fm_.anchor_target() + 0.02)        # a move the fit kept
+        fm_.state, fm_.probe_correction = "fit_center", np.ones(1)
+        fm_.n_solves += 3
+        center = (dict(res="res_fit", snap="fit_center", probe_correction=np.ones(1))
+                  if status in SE.ACCEPTED_FIT_STATUSES else None)
+        return SimpleNamespace(status=status, free=names, theta=np.zeros(1), sigma=np.ones(1),
+                               params=dict(a_corr=(0.0, 0.0, 0.0)), chi2=dict(data=1.0),
+                               record=dict(center=center, specs={}, n_solves=3, wall_s=0.0,
+                                           anchor_follow=dict(n_moves_kept=1)))
+
+    def absorbed(fm_, sl, cfg, s, state_fn, fr, pred, holder):
+        # an absorbed fit (the stand-in has no assembly to re-make the carried state from): the solver at its center
+        fm_.restore(fr.record["center"]["snap"])
+        return dict(status=fr.status, absorbed=True, anchor_follow=fr.record["anchor_follow"]), "res_fit"
+
+    monkeypatch.setattr(SE._fit, "reconstruct", reconstruct)
+    if status in SE.ACCEPTED_FIT_STATUSES:
+        monkeypatch.setattr(SE, "_filter_absorb", absorbed)
+    s = SE.SeriesSettings(filter=True, filter_fit=FIT.FitSettings(free=("a_corr",), anchor_follow=True,
+                                                                   anchor_follow_max_steps=2))
+    holder, box = dict(end="evolved"), dict(moves=3, carried=carried)
+    sl = SimpleNamespace(kinetics=None, sources=None, label="s1")
+    filt, res = SE._filter_carried(fm, sl, _cfg(), s, {}, None, holder, "res_pred", 1.0, box)
+    return fm, before, filt, res, holder, box
+
+
+@pytest.mark.parametrize("carried", [True, False])
+def test_a_filter_fit_that_is_not_absorbed_changes_nothing_that_is_carried(monkeypatch, carried):
+    """A filter fit that is not absorbed leaves the solver as before the fit: its state, probe correction and the
+    carried state, and the anchor target (a move the fit kept is not carried to the steady-state check and the next
+    slice), and its kept moves are not counted along the carried chain.  An absorbed fit keeps its target and counts
+    its moves."""
+    fm, before, filt, res, holder, box = _filter_moving_the_target(monkeypatch, "stalled_no_significant_descent",
+                                                                   carried)
+    assert filt["absorbed"] is False and res == "res_pred"
+    assert fm.state == "evolved" and np.array_equal(fm.probe_correction, np.zeros(1)) and holder == dict(end="evolved")
+    assert np.array_equal(fm.anchor_target(), before)
+    assert box["moves"] == (3 if carried else 0)
+    assert (fm.anchor_offset() is None) is (not carried)
+    fm, before, filt, res, holder, box = _filter_moving_the_target(monkeypatch, "converged", carried)
+    assert filt["absorbed"] is True and res == "res_fit" and fm.state == "fit_center"
+    assert np.array_equal(fm.anchor_target(), before + 0.02) and box["moves"] == 4
+
+
 def test_series_defaults_are_the_capped_moving_anchor_target():
     """The default series: the filter fit follows with at most 2 moves per slice, at most 8 kept moves along a carried
     chain, and the first-slice fit follows with the single-slice cap of 8 moves (both kept core treatments); the old

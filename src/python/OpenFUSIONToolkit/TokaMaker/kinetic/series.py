@@ -2060,7 +2060,10 @@ def _filter_carried(fm, sl, cfg, s, p_pred, state_fn, holder, res, ip1, box, spe
         if ff is not s.filter_fit:      # only when the bound changes the settings: otherwise the call is as it always was
             kw = dict(kw, filter_fit=ff)
         filt, out = _filter_slice(fm, sl, cfg, s, p_pred, state_fn, holder, res, ip1, **kw)
-        box["moves"] = int(box.get("moves", 0)) + _kept_moves(filt) if _anchor_offset(fm) is not None else 0
+        # a fit that is not absorbed changes nothing that is carried: its kept moves do not count (its target is put
+        # back by _filter_absorb)
+        box["moves"] = (int(box.get("moves", 0)) + (_kept_moves(filt) if filt.get("absorbed") else 0)
+                        if _anchor_offset(fm) is not None else 0)
         return filt, out
     pre = dict(snap=fm.snapshot(), pc=fm.probe_correction.copy(), holder=dict(holder), target=fm.anchor_target())
 
@@ -2141,8 +2144,10 @@ def _filter_slice(fm, sl, cfg, s, p_pred, state_fn, holder, res, ip1, speed=None
     of ``s.filter_fit`` (the moving anchor target's per-slice settings, :func:`_filter_carried`).  ``defer_box``
     (:func:`.fit.reconstruct`; the re-test's reference fit): when the fit comes back without its final Jacobian the
     return is ``(None, pending)``, ``pending`` holding the result, the prediction to put back and the fit's solve
-    count, nothing absorbed; :func:`_filter_absorb` finishes it once completed."""
-    pred = dict(res=res, holder=dict(holder), snap=fm.snapshot(), pc=fm.probe_correction.copy())
+    count, nothing absorbed; :func:`_filter_absorb` finishes it once completed.  The prediction keeps the anchor target
+    before the fit (``target``; None for a forward model without one), put back when the fit is not absorbed."""
+    pred = dict(res=res, holder=dict(holder), snap=fm.snapshot(), pc=fm.probe_correction.copy(),
+                target=fm.anchor_target() if hasattr(fm, "anchor_target") else None)
     n0 = fm.n_solves
     fr = _fit.reconstruct(fm, sl.kinetics, sl.sources, cfg, filter_fit or s.filter_fit, params0=p_pred,
                           start=pred["snap"], label=f"{sl.label}:filter", state_fn=state_fn, **_speed_kw(speed),
@@ -2161,7 +2166,8 @@ FILTER_NOT_CARRIED_RULE = (
     "the filter fit is not absorbed: the fitted parameters and chi^2 terms named in 'entries' are those of the fit's "
     "own last center and are NOT carried; the slice's scored equilibrium, its chi^2 and the state carried on are the "
     "evolved, unfitted prediction's, and the standing corrections, the core conductivity correction, the Ip offset "
-    "and the pressure factor stay those of the most recent fitted slice")
+    "and the pressure factor stay those of the most recent fitted slice; the anchor target is the one before the fit "
+    "(moves the fit kept are neither carried nor counted)")
 
 
 def _filter_absorb(fm, sl, cfg, s, state_fn, fr, pred, holder):
@@ -2184,9 +2190,12 @@ def _filter_absorb(fm, sl, cfg, s, state_fn, fr, pred, holder):
         filt["a_eta"] = _eta_of(fr.params)
     if c is None or fr.status not in ACCEPTED_FIT_STATUSES:
         # not absorbed (stalled, max_iter, failed Jacobian or trials, failures): the slice stays at its evolved,
-        # unfitted equilibrium and state
+        # unfitted equilibrium and state, and on the anchor target it had before the fit (a target the fit moved is
+        # not carried)
         fm.restore(pred["snap"])
         fm.probe_correction = pred["pc"].copy()
+        if pred.get("target") is not None:
+            fm.set_anchor_target(pred["target"])
         holder.clear()
         holder.update(pred["holder"])
         filt["note"] = (f"filter fit not converged ({fr.status}): its corrections are not absorbed; the evolved, "

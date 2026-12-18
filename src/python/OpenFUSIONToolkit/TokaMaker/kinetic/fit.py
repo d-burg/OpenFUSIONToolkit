@@ -1147,13 +1147,69 @@ def _row_groups(index, ms, r_axis):
     return keys, edge
 
 
-def q_axis_uncertainty_record(names, J, center, capture, reference, ms):
+#: Rule of the uncertainty part of :func:`q_axis_uncertainty_record` (``record["q_axis_uncertainty"]["sigma_rule"]``).
+Q_AXIS_SIGMA_RULE = (
+    "q0_sigma = sqrt(g^T C g) with g = d|q0|/dtheta over the free parameters (the final Jacobian's columns) and C the "
+    "fit's posterior covariance (the record's 'covariance'); q0_sigma_prior: the same with the prior covariance alone "
+    "(diagonal, the prior widths the fit used; a parameter without a prior row is left out, named in "
+    "'prior_excluded', and its part of the posterior variance is stated); q0_sigma_ratio = q0_sigma / q0_sigma_prior: "
+    "near 1, q0 is set by the priors; small, by the data; q0_variance_share: g_j (C g)_j / (g^T C g) per parameter "
+    "(the shares sum to 1; correlations can make one negative); q0_dominant_parameter: the largest share in "
+    "magnitude.  The same for q_min.  A parameter without a derivative or with a non-finite covariance row (pinned on "
+    "a bound) is left out and named.  WHAT THIS IS: a linearized uncertainty of the axis q WITHIN THE CHOSEN MODEL, at "
+    "the fit's center.  WHAT IT IS NOT: it does not include the dependence on the model's form (the q floor, the "
+    "correction term, the core treatment, the profile shapes) nor systematic errors of the data; a record only, it "
+    "steers nothing")
+
+
+def _linear_sigma(names, g, cov, prior_sigma):
+    """:data:`Q_AXIS_SIGMA_RULE` for one quantity with derivatives ``g`` (None where unknown), the posterior
+    covariance ``cov`` and the prior widths ``prior_sigma`` (None: no prior row)."""
+    n = len(names)
+    cov = np.asarray(cov, float) if cov is not None else np.full((n, n), np.nan)
+    left = {}
+    ok = []
+    for j in range(n):
+        if g[j] is None or not np.isfinite(g[j]):
+            left[names[j]] = "no derivative (the column's state has no value)"
+        elif not np.isfinite(cov[j, j]):
+            left[names[j]] = "no finite posterior variance (pinned on a bound or no covariance)"
+        else:
+            ok.append(j)
+    out = dict(left_out=left)
+    if not ok:
+        return dict(out, sigma=None, sigma_prior=None, sigma_ratio=None, variance_share={}, dominant_parameter=None,
+                    prior_excluded=[], variance_no_prior_part=None, reason="no parameter with a derivative and a "
+                                                                            "finite posterior variance")
+    gv = np.array([g[j] for j in ok], float)
+    C = cov[np.ix_(ok, ok)]
+    if not np.all(np.isfinite(C)):
+        return dict(out, sigma=None, sigma_prior=None, sigma_ratio=None, variance_share={}, dominant_parameter=None,
+                    prior_excluded=[], variance_no_prior_part=None, reason="non-finite posterior covariance")
+    Cg = C @ gv
+    var = float(gv @ Cg)
+    share = {names[j]: (float(gv[i] * Cg[i] / var) if var > 0 else None) for i, j in enumerate(ok)}
+    pe = [i for i, j in enumerate(ok) if prior_sigma[j] is None]
+    pv = float(sum(gv[i] ** 2 * float(prior_sigma[j]) ** 2 for i, j in enumerate(ok) if prior_sigma[j] is not None))
+    sig = float(np.sqrt(var)) if var >= 0 else None
+    sig_p = float(np.sqrt(pv)) if any(prior_sigma[j] is not None for j in ok) else None
+    dom = max((k for k in share if share[k] is not None), key=lambda k: abs(share[k]), default=None)
+    return dict(out, sigma=sig, sigma_prior=sig_p,
+                sigma_ratio=(float(sig / sig_p) if sig is not None and sig_p else None),
+                variance=var, variance_share=share, dominant_parameter=dom,
+                prior_excluded=[names[ok[i]] for i in pe],
+                variance_no_prior_part=(float(gv[pe] @ C[np.ix_(pe, pe)] @ gv[pe]) if pe else 0.0))
+
+
+def q_axis_uncertainty_record(names, J, center, capture, reference, ms, cov=None, prior_sigma=None):
     """RECORD that steers nothing (``record["q_axis_uncertainty"]``): the change of the axis ``|q0|`` and of
     ``q_min`` per unit parameter in each column of the fit's final consistent Jacobian ``J`` and the column's data
     rows by fit group (:data:`Q_AXIS_COLUMNS_RULE`).  ``capture``: the per-column captures of the Jacobian's consistent
     solves (``{j: dict(step, q0, q_min, ...)}``) when ``J`` is a Jacobian of this fit's consistent columns at
-    ``center``, else None; ``reference``: :func:`_column_axis_q` of the center's state.  Without a final Jacobian, or
-    with one that is not of such columns, the record says so (``computed`` False, ``reason``)."""
+    ``center``, else None; ``reference``: :func:`_column_axis_q` of the center's state.  With ``cov`` (the fit's
+    posterior covariance) and ``prior_sigma`` (the prior widths of ``names``, None without a prior row) also the
+    linearized uncertainty of :data:`Q_AXIS_SIGMA_RULE`.  Without a final Jacobian, or with one that is not of such
+    columns, the record says so (``computed`` False, ``reason``)."""
     out = dict(rule=Q_AXIS_COLUMNS_RULE, free=list(names))
     if J is None or center is None:
         out.update(computed=False, reason="no final Jacobian: this fit returned no Jacobian of consistent columns at "
@@ -1208,6 +1264,16 @@ def q_axis_uncertainty_record(names, J, center, capture, reference, ms):
                groups=order + (["mse"] if mse_all.size and "mse" not in rows else []),
                dq0_dtheta=dq0, dq_min_dtheta=dqm, columns=cols,
                **{f"reference_{k}": ref[k] for k in ("q0_error", "q_min_error") if k in ref})
+    ps = list(prior_sigma) if prior_sigma is not None else [None] * len(names)
+    for pre, g in (("q0", dq0), ("q_min", dqm)):
+        sg = _linear_sigma(list(names), g, cov, ps)
+        out.update({f"{pre}_sigma": sg["sigma"], f"{pre}_sigma_prior": sg["sigma_prior"],
+                    f"{pre}_sigma_ratio": sg["sigma_ratio"], f"{pre}_variance_share": sg["variance_share"],
+                    f"{pre}_dominant_parameter": sg["dominant_parameter"],
+                    f"{pre}_sigma_detail": {k: sg.get(k) for k in ("variance", "prior_excluded",
+                                                                   "variance_no_prior_part", "left_out", "reason")}})
+    out["prior_sigma"] = ps
+    out["sigma_rule"] = Q_AXIS_SIGMA_RULE
     return out
 
 
@@ -3255,7 +3321,8 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                   and last["center"] is center else None)
         rec["q_axis_uncertainty"] = q_axis_uncertainty_record(
             names, J, center, aq_cap,
-            None if (center is None or aq_cap is None) else _column_axis_q(fm, center["snap"], center["res"]), ms)
+            None if (center is None or aq_cap is None) else _column_axis_q(fm, center["snap"], center["res"]), ms,
+            cov=cov, prior_sigma=[model.spec(n, settings)["prior"][1] for n in names])
         if "a_core" in names:
             # the OPTIONAL core term (module docstring): its value, sigma, bound and constants (a record only)
             jc = names.index("a_core")

@@ -23,13 +23,15 @@ Checked, against the slice with Ip > 0 and B_T > 0:
 
 (a) the invariant quantities are the same, bit for bit: status, free set, fitted parameters and their sigmas, chi^2
     (objective, data, prior, per group), number of solves, |q| (axis, 0.95, 0.9; in the record's ``q`` and in the
-    final solve's statistics), the pressure frames, the solved
+    final solve's statistics), the axis-q record of the final Jacobian (|q0|, its derivatives, sigmas, variance
+    shares and the columns' rows by group), the pressure frames, the solved
     flux on the mesh nodes, and the pressure, flux, P', FF' and |q| of the written g-file.  A sign missing on any
     input row or in the score map makes the fit of the reversed slice another fit (or a refusal);
 (b) the lab outputs carry the discharge's signs: the measured and fitted Ip (sign(Ip)), the modeled flux loops,
     probes, coil currents and the VSC current (times sign(Ip)), the modeled MSE (times sign(Ip) sign(B_T)), the
     helicity signs, and the solver's signed q kept beside |q| in the final solve's statistics (sign of B_T in the
-    solver's frame); a sign error in the output maps shows here;
+    solver's frame), while the axis-q record states |q0| (equal to the record's q_0) with a positive sigma; a sign
+    error in the output maps shows here;
 (c) the g-file read back with OFT's reader (``util.read_eqdsk``) has the facility convention: CURRENT of sign(Ip),
     BCENTR and every FPOL of sign(B_T), SIMAG < SIBRY, QPSI > 0; TokaMaker's own file (``convention='native'``) has
     CURRENT > 0, SIMAG > SIBRY and QPSI of sign(B_T).
@@ -184,7 +186,8 @@ def child(out, sip, sbt):
                       pressure_frames=_hex(rr.get("pressure_frames")),
                       stats_q={k: _hex((rr["final_center"]["stats"] or {}).get(k)) for k in ("q_0", "q_95", "q_90")},
                       stats_q_signed={k: _hex(v) for k, v in
-                                      (rr["final_center"]["stats"] or {}).get("q_solver_signed", {}).items()})
+                                      (rr["final_center"]["stats"] or {}).get("q_solver_signed", {}).items()},
+                      q_axis_uncertainty=_hex(_qau(rr.get("q_axis_uncertainty"))))
     if center.get("snap") is None:
         with open(out, "w") as fh:
             json.dump(rec, fh)
@@ -212,6 +215,17 @@ def child(out, sip, sbt):
     rec["gfile"] = gf
     with open(out, "w") as fh:
         json.dump(rec, fh, indent=1)
+
+
+#: Entries of the axis-q record of the final Jacobian (``record["q_axis_uncertainty"]``) compared across the signs.
+_QAU_KEYS = ("computed", "q0", "q_min", "dq0_dtheta", "dq_min_dtheta", "q0_sigma", "q0_sigma_prior", "q0_sigma_ratio",
+             "q0_variance_share", "q0_dominant_parameter", "q_min_sigma", "q_min_sigma_prior", "q_min_sigma_ratio",
+             "r_axis_m", "groups", "columns")
+
+
+def _qau(q):
+    """The compared entries of an axis-q record (None when absent)."""
+    return None if q is None else {k: q.get(k) for k in _QAU_KEYS}
 
 
 def _drop_wall(o):
@@ -285,7 +299,7 @@ def test_invariant_quantities_identical(results, signs):
     r, b = results[signs], _base(results)
     assert r["truth"] == b["truth"], (signs, r["truth"], b["truth"])
     for k in ("status", "free", "theta", "sigma", "chi2", "params", "n_solves", "q", "pressure_frames", "psi_sha",
-              "stats_q"):
+              "stats_q", "q_axis_uncertainty"):
         assert r["fit"][k] == b["fit"][k], (signs, k)
     for k in ("psirz", "pprime", "ffprim", "pres", "qpsi"):
         assert r["gfile"]["facility"]["sha"][k] == b["gfile"]["facility"]["sha"][k], (signs, k)
@@ -321,6 +335,10 @@ def test_lab_outputs_carry_the_discharge_signs(results, signs):
     qs = {k: float.fromhex(v) for k, v in r["fit"]["stats_q_signed"].items()}
     assert set(qs) == {"q_0", "q_95", "q_90"}
     assert all(np.sign(v) == sbt and abs(v) == float.fromhex(r["fit"]["stats_q"][k]) for k, v in qs.items()), qs
+    # the axis-q record of the final Jacobian states |q0| (the record's own q_0) and a positive sigma
+    qa = r["fit"]["q_axis_uncertainty"]
+    assert qa["computed"] is True and qa["q0"] == q["q_0"] and float.fromhex(qa["q0"]) > 0
+    assert float.fromhex(qa["q0_sigma"]) > 0 and float.fromhex(qa["q0_sigma_prior"]) > 0
 
 
 @pytest.mark.parametrize("signs", SIGNS)

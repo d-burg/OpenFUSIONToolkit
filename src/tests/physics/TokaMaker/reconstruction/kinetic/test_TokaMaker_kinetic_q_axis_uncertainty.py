@@ -23,7 +23,11 @@ Checked:
     consistent solves (labels, parameters, starting states, in order), the snapshots and restores of the forward
     model, the returned status, parameters, sigmas, covariance, chi^2 and number of solves are the same, and the record
     is the same apart from its ``q_axis_uncertainty`` entry;
-(c) a fit with no final Jacobian (no free parameter) states so (``computed`` False and the reason).
+(c) a fit with no final Jacobian (no free parameter) states so (``computed`` False and the reason);
+(d) the uncertainty: q0_sigma = sqrt(g^T C g) with the returned covariance, the prior-only sigma over the parameters
+    with a prior row (the one without is named and its posterior part stated), their ratio, the variance shares
+    (summing to 1) and the dominant parameter; the same for q_min; parameters without a derivative or with a
+    non-finite covariance row are left out and named.
 """
 from types import SimpleNamespace
 
@@ -200,3 +204,40 @@ def test_a_fit_without_a_final_jacobian_says_so(monkeypatch):
     assert out.status == "no_free_parameters"
     q = out.record["q_axis_uncertainty"]
     assert q["computed"] is False and "no final Jacobian" in q["reason"]
+
+
+def test_sigma_from_the_posterior_and_from_the_priors(monkeypatch):
+    """q0_sigma = sqrt(g^T C g) with the returned covariance; the prior-only sigma over the parameters with a prior row
+    (``ip_rel`` has none: left out and named, its posterior part stated); the variance shares sum to 1."""
+    fm = FakeFM()
+    _install(monkeypatch, fm)
+    out = _fit(fm)
+    q = out.record["q_axis_uncertainty"]
+    C = np.asarray(out.covariance)
+    for pre, g in (("q0", G_Q0), ("q_min", G_QMIN)):
+        gg = np.asarray(q["dq0_dtheta" if pre == "q0" else "dq_min_dtheta"], float)
+        assert gg == pytest.approx(g, rel=1e-6)
+        var = gg @ C @ gg
+        assert q[f"{pre}_sigma"] == pytest.approx(np.sqrt(var), rel=1e-12)
+        assert q[f"{pre}_sigma_prior"] == pytest.approx(abs(gg[0]) * SPEC["prior"][1], rel=1e-12)
+        assert q[f"{pre}_sigma_ratio"] == pytest.approx(q[f"{pre}_sigma"] / q[f"{pre}_sigma_prior"], rel=1e-12)
+        sh = q[f"{pre}_variance_share"]
+        assert set(sh) == {"s_bs", "ip_rel"} and sum(sh.values()) == pytest.approx(1.0, rel=1e-12)
+        assert sh["s_bs"] == pytest.approx(gg[0] * (C @ gg)[0] / var, rel=1e-12)
+        assert q[f"{pre}_dominant_parameter"] == max(sh, key=lambda k: abs(sh[k]))
+        d = q[f"{pre}_sigma_detail"]
+        assert d["prior_excluded"] == ["ip_rel"] and d["left_out"] == {}
+        assert d["variance_no_prior_part"] == pytest.approx(gg[1] ** 2 * C[1, 1], rel=1e-12)
+    assert q["prior_sigma"] == [SPEC["prior"][1], None]
+    assert q["sigma_rule"] == FIT.Q_AXIS_SIGMA_RULE
+    assert "WITHIN THE CHOSEN MODEL" in FIT.Q_AXIS_SIGMA_RULE and "does not include" in FIT.Q_AXIS_SIGMA_RULE
+
+
+def test_linear_sigma_leaves_out_and_names_what_it_cannot_use():
+    names = ["a", "b", "c"]
+    cov = np.array([[0.04, 0.01, 0.0], [0.01, 0.09, 0.0], [0.0, 0.0, np.nan]])
+    out = FIT._linear_sigma(names, [2.0, None, 1.0], cov, [0.5, 1.0, 1.0])
+    assert out["sigma"] == pytest.approx(2.0 * 0.2, rel=1e-12) and out["sigma_prior"] == pytest.approx(1.0, rel=1e-12)
+    assert set(out["left_out"]) == {"b", "c"} and out["variance_share"] == {"a": 1.0}
+    none = FIT._linear_sigma(names, [None, None, None], cov, [0.5, 1.0, 1.0])
+    assert none["sigma"] is None and none["reason"]

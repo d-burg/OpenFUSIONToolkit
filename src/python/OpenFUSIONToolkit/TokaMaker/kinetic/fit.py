@@ -1007,14 +1007,17 @@ Q_AXIS_TRACE_PSIN = (0.01, 0.015, 0.02, 0.025, 0.03)
 Q_PROFILE_AXIS_PSIN = tuple(np.linspace(0.01, 0.995, 100).tolist())
 
 
-def _closed_form_axis_q(gs, patches):
+def _closed_form_axis_q(gs, patches, nodes=None):
     """The closed-form axis q of the solver's present state on each patch size of ``patches`` (nodes nearest the
-    axis): ``(R0, Z0, F0, {n: hessian}, {n: signed q0})`` (:func:`q_axis_record`).  Raises on failure."""
+    axis): ``(R0, Z0, F0, {n: hessian}, {n: signed q0})`` (:func:`q_axis_record`).  ``gs`` may also be a copy of a
+    state (a :meth:`.forward.ForwardModel.snapshot`, which has no mesh nodes of its own): ``nodes`` are then the
+    mesh nodes (default ``gs.r``).  Raises on failure."""
     from . import coordinates as _co
     r0, z0 = (float(v) for v in gs.o_point)
     f0 = float(np.asarray(gs.get_profiles(psi=np.array([0.0]))[1], float)[0])
     psi = np.asarray(gs.get_psi(False), float)
-    r, z = np.asarray(gs.r, float)[:, 0], np.asarray(gs.r, float)[:, 1]
+    rn = np.asarray(gs.r if nodes is None else nodes, float)
+    r, z = rn[:, 0], rn[:, 1]
     hs = {m: _co.psi_hessian_patch(r, z, psi, r0, z0, m) for m in patches}
     qs = {m: _co.q_axis_closed_form(f0, r0, h) for m, h in hs.items()}
     return r0, z0, f0, hs, qs
@@ -1067,6 +1070,144 @@ def q_axis_record(gs, n_nodes=None):
                               outermost_finite_psi_n=(float(xp[fin][-1]) if fin.any() else None))
     except Exception as exc:  # noqa: BLE001
         out["profile"] = dict(error=f"{type(exc).__name__}: {exc}"[:300])
+    return out
+
+
+#: Rule of the per-column part of :func:`q_axis_uncertainty_record` (``record["q_axis_uncertainty"]``).
+Q_AXIS_COLUMNS_RULE = (
+    "per column of the fit's final consistent Jacobian, from the state that column's consistent solve produced (a copy "
+    "of it, the state its data residuals come from; no extra solve) and the state of the fit's center: |q0| on each "
+    "by the closed form of record['q_axis'] (F0 / (R0 sqrt(psi_RR psi_ZZ - psi_RZ^2)), default patch, read on the "
+    "state copies, no tracing); q_min = the minimum of the traced |q| the consistent solve already made of that state "
+    "(as floor_effect['q_min_traced_eq']); d/dtheta = (column value - center value) / the column's signed step; the "
+    "column's data rows by fit group, MSE also split into the inner chords (|R - R_axis| below the first edge of the "
+    "MSE radial classes of the series records, R_axis of the center's state) and the rest: norm_by_group = norm of the "
+    "column's rows (per unit parameter), gradient_by_group = the column's rows times the center's residuals (that "
+    "group's part of J^T r)")
+
+
+def _state_axis_q(fm, snap):
+    """``|q0|`` (closed form of :func:`q_axis_record`, default patch) and the axis position of a COPY of a solver
+    state (``snap``: :meth:`.forward.ForwardModel.snapshot`), read on that copy alone with the mesh nodes of the
+    forward model's solver; the solver's own state is not read or changed.  Raises on failure."""
+    from . import coordinates as _co
+    n = int(_co.Q_AXIS_PATCH_NODES)
+    r0, z0, _f0, _hs, qs = _closed_form_axis_q(snap, (n,), nodes=fm.gs.r)
+    return dict(q0=_ori.q_magnitude(qs[n]), R0=r0, Z0=z0)
+
+
+def _traced_q_min(res):
+    """The minimum of the traced ``|q|`` a consistent solve made of its own final state (``res.lag["phys"]["q"]``,
+    as ``floor_effect["q_min_traced_eq"]``); None when absent."""
+    lag = getattr(res, "lag", None)
+    phys = lag.get("phys") if isinstance(lag, dict) else None
+    q = None if not isinstance(phys, dict) else phys.get("q")
+    if q is None:
+        return None
+    q = np.abs(np.asarray(q, float))
+    fin = np.isfinite(q)
+    return float(np.min(q[fin])) if np.any(fin) else None
+
+
+def _column_axis_q(fm, snap, res):
+    """RECORD capture of one consistent state (:data:`Q_AXIS_COLUMNS_RULE`): ``q0``, ``R0``, ``Z0`` of the state copy
+    ``snap`` and ``q_min`` of the solve result ``res``.  A failure is stated (``q0_error``, ``q_min_error``), never
+    raised; nothing is solved and the solver is not touched."""
+    out = {}
+    try:
+        out.update(_state_axis_q(fm, snap))
+    except Exception as exc:  # noqa: BLE001 -- a record: any failure is stated, never raised
+        out["q0_error"] = f"{type(exc).__name__}: {exc}"[:300]
+    try:
+        out["q_min"] = _traced_q_min(res)
+    except Exception as exc:  # noqa: BLE001
+        out["q_min_error"] = f"{type(exc).__name__}: {exc}"[:300]
+    return out
+
+
+def _row_groups(index, ms, r_axis):
+    """The group of each data row of ``index`` for :func:`q_axis_uncertainty_record`: the fit group, MSE rows as
+    ``mse_inner`` / ``mse_rest`` by ``|R - r_axis|`` against the first edge of the MSE radial classes (``mse`` when
+    the axis or a chord radius is unknown).  Returns ``(keys, edge_m)``."""
+    from .series import MSE_RADIAL_CLASSES_M
+    edge = float(MSE_RADIAL_CLASSES_M[0])
+    rmap = {}
+    grp = getattr(ms, "groups", {}).get("mse")
+    if grp is not None and "r" in (getattr(grp, "geometry", None) or {}):
+        for lab, rr in zip(grp.labels, np.asarray(grp.geometry["r"], float)):
+            rmap.setdefault(lab, float(rr))
+    keys = []
+    for g, lab in index:
+        if g != "mse":
+            keys.append(str(g))
+        elif r_axis is None or lab not in rmap or not np.isfinite(rmap[lab]):
+            keys.append("mse")
+        else:
+            keys.append("mse_inner" if abs(rmap[lab] - float(r_axis)) < edge else "mse_rest")
+    return keys, edge
+
+
+def q_axis_uncertainty_record(names, J, center, capture, reference, ms):
+    """RECORD that steers nothing (``record["q_axis_uncertainty"]``): the change of the axis ``|q0|`` and of
+    ``q_min`` per unit parameter in each column of the fit's final consistent Jacobian ``J`` and the column's data
+    rows by fit group (:data:`Q_AXIS_COLUMNS_RULE`).  ``capture``: the per-column captures of the Jacobian's consistent
+    solves (``{j: dict(step, q0, q_min, ...)}``) when ``J`` is a Jacobian of this fit's consistent columns at
+    ``center``, else None; ``reference``: :func:`_column_axis_q` of the center's state.  Without a final Jacobian, or
+    with one that is not of such columns, the record says so (``computed`` False, ``reason``)."""
+    out = dict(rule=Q_AXIS_COLUMNS_RULE, free=list(names))
+    if J is None or center is None:
+        out.update(computed=False, reason="no final Jacobian: this fit returned no Jacobian of consistent columns at "
+                                          "its center")
+        return out
+    if capture is None:
+        out.update(computed=False, reason="the final Jacobian is not one of this fit's consistent-column Jacobians at "
+                                          "its center (central differences or a Jacobian made elsewhere): no column "
+                                          "states")
+        return out
+    ref = dict(reference or {})
+    q0r, qmr, r_axis = ref.get("q0"), ref.get("q_min"), ref.get("R0")
+    index = list(center.get("index") or [])
+    keys, edge = _row_groups(index, ms, r_axis)
+    order = list(dict.fromkeys(keys))
+    rows ={k: np.array([i for i, kk in enumerate(keys) if kk == k], dtype=int) for k in order}
+    mse_all = np.array([i for i, kk in enumerate(keys) if kk.startswith("mse")], dtype=int)
+    r_ref = np.asarray(center.get("r_data"), float)
+
+    def by_group(col):
+        nb = {k: float(np.linalg.norm(col[ix])) for k, ix in rows.items()}
+        gb = {k: float(col[ix] @ r_ref[ix]) for k, ix in rows.items()}
+        if mse_all.size and "mse" not in rows:
+            nb["mse"] = float(np.linalg.norm(col[mse_all]))
+            gb["mse"] = float(col[mse_all] @ r_ref[mse_all])
+        return nb, gb
+
+    def deriv(v, v0, h):
+        if v is None or v0 is None or h is None or not h or not (np.isfinite(v) and np.isfinite(v0)):
+            return None
+        return float((v - v0) / h)
+
+    cols, dq0, dqm = [], [], []
+    for j, n in enumerate(names):
+        cj = capture.get(j)
+        col = np.asarray(J[:, j], float)
+        nb, gb = by_group(col)
+        row = dict(name=n, norm=float(np.linalg.norm(col)), norm_by_group=nb, gradient_by_group=gb)
+        if cj is None:
+            row.update(captured=False)
+            dq0.append(None)
+            dqm.append(None)
+        else:
+            h = cj.get("step")
+            row.update(captured=True, step=h, q0=cj.get("q0"), q_min=cj.get("q_min"),
+                       dq0_dtheta=deriv(cj.get("q0"), q0r, h), dq_min_dtheta=deriv(cj.get("q_min"), qmr, h),
+                       **{k: cj[k] for k in ("q0_error", "q_min_error") if k in cj})
+            dq0.append(row["dq0_dtheta"])
+            dqm.append(row["dq_min_dtheta"])
+        cols.append(row)
+    out.update(computed=True, q0=q0r, q_min=qmr, r_axis_m=r_axis, mse_inner_edge_m=edge,
+               groups=order + (["mse"] if mse_all.size and "mse" not in rows else []),
+               dq0_dtheta=dq0, dq_min_dtheta=dqm, columns=cols,
+               **{f"reference_{k}": ref[k] for k in ("q0_error", "q_min_error") if k in ref})
     return out
 
 
@@ -2981,6 +3122,9 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
     speed = _speed.check_speed(speed, fm)
     branch_jacobians = []
     accept_box = dict(n=0, n_changed=0)         # floor_state "corrected": accepted steps (_note_accept)
+    # record only (q_axis_uncertainty_record): the axis-q captures of the consistent columns of the Jacobian being made
+    # ("columns") and of the last consistent-column Jacobian made ("last": its J, center and captures)
+    axis_q_box = dict(columns={}, last=None)
     settings = settings or FitSettings()
     # jacobian_steps="broyden" (module docstring): the step Jacobian and its counters; None in the other modes
     bro = (dict(J=None, age=0, handed_over=False, n_fresh=0, n_approx=0, n_updates=0, pre=None)
@@ -3105,6 +3249,13 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
             # bound handling (module docstring, BOUND_RECORD_RULE): at-bound / pinned record; under "active_set" the
             # conditional covariance and the degrees of freedom without the pinned parameters
             cov, sig, chi = _bounds_record(rec, names, th_b, lo, hi, settings, center, J, model, cov, sig, chi)
+        # record only: the axis q's change per parameter in the final Jacobian's columns (no solve)
+        last = axis_q_box["last"]
+        aq_cap = (last["columns"] if last is not None and J is not None and last["J"] is J and center is not None
+                  and last["center"] is center else None)
+        rec["q_axis_uncertainty"] = q_axis_uncertainty_record(
+            names, J, center, aq_cap,
+            None if (center is None or aq_cap is None) else _column_axis_q(fm, center["snap"], center["res"]), ms)
         if "a_core" in names:
             # the OPTIONAL core term (module docstring): its value, sigma, bound and constants (a record only)
             jc = names.index("a_core")
@@ -3489,6 +3640,11 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                 info["attempts"][-1]["cut_to_bound"] = True
             if shrunk:
                 info["attempts"][-1]["shrunk"] = True
+            if not lagged and extra_state is not None:
+                # record only (q_axis_uncertainty_record): the axis q of this column's consistent state, read on its
+                # copy; no solve, the solver is not touched
+                axis_q_box["columns"][j] = dict(_column_axis_q(fm, extra_state[0], (extra_state[1] or {}).get("res")),
+                                                step=float(direction * h))
             J[:, j] = dr / (direction * h)
             kept = direction * h
             if ok or at_bound or shrunk:
@@ -3518,12 +3674,15 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
         J = np.zeros((c["r_data"].size, len(names)))
         cols = []
         pre = bro["pre"] if (bro is not None and not lagged) else None
+        axis_q_box["columns"] = {}
         for j, n in enumerate(names):
             if pre is not None and pre["center"] is c and pre["j"] == j:
                 # jacobian_steps="broyden": this column was made at this center before its first step (with the
                 # noise measurement); the same solves, not repeated
                 J[:, j] = pre["col"]
                 info, early = dict(pre["info"], made_before_first_step=True), None
+                if pre.get("axis_q") is not None:
+                    axis_q_box["columns"][j] = pre["axis_q"]
             else:
                 info, early = one_column(c, j, n, lab, lagged, solve_col, r_ref, J, cols)
             if early is not None:
@@ -3536,6 +3695,9 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
                    noise_source="consistent re-solve (measured once)", columns=cols,
                    column_kind=("lagged single solves (geometry-dependent inputs of the center)" if lagged
                                 else "consistent solves (no lagged inputs)"))
+        # record only: the column captures of this Jacobian, read by q_axis_uncertainty_record when it is the final one
+        if not lagged:
+            axis_q_box["last"] = dict(J=J, center=c, columns=dict(axis_q_box["columns"]))
         return J, out
 
     def stall_diagnostics(c, Jf, jf_info, lab):
@@ -3643,13 +3805,14 @@ def _reconstruct(fm, kin, src, cfg, settings=None, params0=None, start=None, ini
         (which measures the noise, as the first column of the default does), kept for that center's consistent
         Jacobian.  Returns ``None`` or the failed Jacobian's ``(None, info)``."""
         Jt = np.zeros((c["r_data"].size, len(names)))
+        axis_q_box["columns"] = {}
         info, early = one_column(c, 0, names[0], lab, False, column_solve, c["r_data"], Jt, [])
         if early is not None:
             return early
         if info.get("failed"):
             return None, dict(reason=f"column {names[0]} failed: {info['failed']}", columns=[info],
                               column_kind="consistent solves (no lagged inputs)")
-        bro["pre"] = dict(center=c, j=0, col=Jt[:, 0].copy(), info=info)
+        bro["pre"] = dict(center=c, j=0, col=Jt[:, 0].copy(), info=info, axis_q=axis_q_box["columns"].get(0))
         bro["J"][:, 0] = Jt[:, 0]
         return None
 

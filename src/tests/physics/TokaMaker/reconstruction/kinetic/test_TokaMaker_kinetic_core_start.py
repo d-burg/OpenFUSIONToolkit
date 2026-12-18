@@ -242,3 +242,29 @@ def test_staged_on_failure_not_converged_returns_the_staged_fit(monkeypatch):
     assert of["rerun"] is True and of["rule"] == FIT.CORE_START_ON_FAILURE_RULE
     assert of["direct"]["status"] == cold.status and of["direct"]["objective"] == cold.chi2["objective"]
     assert of["direct"]["n_solves"] == fm_c.n_solves and of["n_solves_total"] == fm_o.n_solves
+
+
+#: The entries of the direct fit's record before its own result was added (status, objective, terms, solves).
+DIRECT_BASE_KEYS = {"status", "objective", "data", "prior", "n_solves", "wall_s", "moves_kept"}
+
+
+@pytest.mark.parametrize("max_iter", [None, 1])
+def test_staged_on_failure_records_the_direct_fits_own_result(monkeypatch, max_iter):
+    """The direct fit's free parameters, parameter vector, sigma, covariance (the single-slice layout), parameters and
+    chi^2 terms are recorded next to the returned fit's, whether or not it was rerun; they are the cold fit's own, and
+    the returned fit and the other entries of the record are unchanged."""
+    kw = {} if max_iter is None else dict(max_iter=max_iter)
+    cold, _, _ = _fit_on(monkeypatch, "cold", **kw)
+    on, _, _ = _fit_on(monkeypatch, "staged_on_failure", **kw)
+    d = on.record["core_start"]["on_failure"]["direct"]
+    assert d["free"] == list(cold.free) and d["theta"] == cold.theta.tolist()
+    assert repr(d["sigma"]) == repr(cold.sigma.tolist()) and repr(d["covariance"]) == repr(cold.covariance.tolist())
+    assert repr(d["params"]) == repr(cold.params) and repr(d["chi2"]) == repr(cold.chi2)
+    assert set(d) == DIRECT_BASE_KEYS | {"free", "theta", "sigma", "covariance", "params", "chi2"}
+    assert d["status"] == cold.status and d["objective"] == cold.chi2["objective"]
+    assert d["data"] == cold.chi2.get("data") and d["prior"] == cold.chi2.get("prior")
+    if max_iter is None:
+        _same_fit(on, cold)
+    else:
+        staged, _, _ = _fit_on(monkeypatch, "staged", **kw)
+        _same_fit(on, staged)

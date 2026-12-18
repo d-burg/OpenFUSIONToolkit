@@ -2148,7 +2148,8 @@ def _staged_on_failure(fm, chain, given, st, params0, start, initial_profiles, l
     """``FitSettings.core_start = "staged_on_failure"`` (:data:`CORE_START_ON_FAILURE_RULE`): the direct fit, and only
     when its status is not converged, the staged start (:func:`_staged_core_start`) from the state, probe correction and
     anchor target the direct fit started from.  The returned fit's ``record["core_start"]["on_failure"]`` states
-    whether the rerun happened and the direct fit's status, objective, chi^2 terms, solves and wall time."""
+    whether the rerun happened and the direct fit's status, objective, chi^2 terms, solves and wall time, and its own
+    result (:func:`_direct_fit_record`: free parameters, parameter vector, sigma, covariance, parameters, chi^2)."""
     t0, n0 = time.perf_counter(), fm.n_solves
     snap0 = fm.snapshot()
     pc0 = np.array(getattr(fm, "probe_correction", np.zeros(0)), float)
@@ -2159,6 +2160,9 @@ def _staged_on_failure(fm, chain, given, st, params0, start, initial_profiles, l
     direct = dict(status=fr_d.status, objective=ch.get("objective"), data=ch.get("data"), prior=ch.get("prior"),
                   n_solves=fm.n_solves - n0, wall_s=round(time.perf_counter() - t0, 2),
                   moves_kept=(rd.get("anchor_follow") or {}).get("n_moves_kept"))
+    # the direct fit's own result next to the returned fit's (a record only): its free parameters, parameter vector,
+    # sigma, covariance (the single-slice record's layout), full parameters and chi^2 terms
+    direct.update(_direct_fit_record(fr_d))
     rerun = fr_d.status not in CONVERGED_STATUSES
     if not rerun:
         fr = fr_d
@@ -2177,6 +2181,21 @@ def _staged_on_failure(fm, chain, given, st, params0, start, initial_profiles, l
                                                        n_solves_total=fm.n_solves - n0,
                                                        wall_s_total=round(time.perf_counter() - t0, 2)))
     return fr
+
+
+def _direct_fit_record(fr):
+    """RECORD of a fit's own result in the layout of the single-slice record: ``free``, ``theta``, ``sigma``,
+    ``covariance`` (square, in the order of ``free``), ``params`` (the full parameters) and ``chi2`` (every term); an
+    entry the fit does not carry is None.  Nothing reads it."""
+    def arr(name):
+        v = getattr(fr, name, None)
+        return None if v is None else np.asarray(v, float).tolist()
+    free = getattr(fr, "free", None)
+    params = getattr(fr, "params", None)
+    chi = getattr(fr, "chi2", None)
+    return dict(free=None if free is None else list(free), theta=arr("theta"), sigma=arr("sigma"),
+                covariance=arr("covariance"), params=None if params is None else dict(params),
+                chi2=None if chi is None else dict(chi))
 
 
 def _staged_core_start(fm, chain, st, params0, start, initial_profiles, label):

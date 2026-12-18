@@ -10,7 +10,8 @@
 ``core_start.on_failure``); the option itself is tested in ``test_TokaMaker_kinetic_core_start.py``.
 
 * A converged direct fit: no rerun, the series runs, the record says so.
-* A direct fit that is not converged and a converged rerun: the series starts from the rerun, recorded.
+* A direct fit that is not converged and a converged rerun: the series starts from the rerun, recorded; the direct
+  fit's own result in the library's record is kept next to the rerun's.
 * Both not converged: the series is refused with a message naming the retry (status
   ``refused_initial_fit_not_converged``).
 * Without the option nothing changes (the message and records of the default).
@@ -29,7 +30,7 @@ from OpenFUSIONToolkit.TokaMaker.kinetic import series as SE
 FREE = ("a_corr", "s_press", "a_eta")
 
 
-def _series(monkeypatch, direct, rerun="converged", core_start="staged_on_failure"):
+def _series(monkeypatch, direct, rerun="converged", core_start="staged_on_failure", direct_record=None):
     """A two-slice series whose first-slice fit ends ``direct``; with core_start "staged_on_failure" a direct fit that
     is not converged is rerun (as the library does) and ends ``rerun``.  No filter fit."""
     lag = SD._lag()
@@ -53,7 +54,8 @@ def _series(monkeypatch, direct, rerun="converged", core_start="staged_on_failur
             status = rerun if again else direct
             rec["core_start"] = dict(start="staged" if again else "staged_on_failure",
                                      on_failure=dict(rule=FIT.CORE_START_ON_FAILURE_RULE, rerun=again,
-                                                     direct=dict(status=direct, objective=1.0, n_solves=3)))
+                                                     direct=(dict(status=direct, objective=1.0, n_solves=3)
+                                                             if direct_record is None else direct_record)))
         center = dict(res=SD._result(lag, st0), snap=dict(key="pred"), probe_correction=np.zeros(0))
         return SimpleNamespace(status=status, theta=np.array([0.0, 0.0, 0.0, 0.05]), sigma=np.full(4, 0.01),
                                free=names, params=dict(p), chi2={},
@@ -113,3 +115,15 @@ def test_the_retry_settings():
     for cs in ("staged", "staged_on_failure"):
         with pytest.raises(NotImplementedError, match=f"filter_fit.core_start='{cs}' is refused"):
             SE.SeriesSettings(filter_fit=FIT.FitSettings(free=FREE, core_start=cs))
+
+
+def test_the_series_keeps_the_direct_fits_own_result_next_to_the_rerun(monkeypatch):
+    """The direct fit's own result in the library's record (free parameters, parameter vector, sigma, covariance,
+    parameters, chi^2) is kept in the series record as the library gives it, next to the rerun's own entries."""
+    direct = dict(status="stalled", objective=1.0, n_solves=3, free=["a_eta"], theta=[0.2], sigma=[0.1],
+                  covariance=[[0.01]], params=dict(a_eta=0.2), chi2=dict(objective=1.0, data=0.9, prior=0.1))
+    out, _ = _series(monkeypatch, "stalled", direct_record=direct)
+    r = out["initial_fit_retry"]
+    assert r["direct"] == direct and out["slices"][0]["fit"]["retry"]["direct"] == direct
+    f = out["slices"][0]["fit"]
+    assert f["status"] == "converged" and f["theta"] == [0.0, 0.0, 0.0, 0.05]

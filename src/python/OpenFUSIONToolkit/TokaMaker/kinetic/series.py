@@ -385,6 +385,11 @@ STANDING_CHANGE_REPORT_LEVEL = 3.0
 MSE_RADIAL_CLASSES_M = (0.15, 0.35)
 STEADY_STATE_CHECK_NOTE = ("a record for the reader: the slice's model steady state with no fit, scored on the same "
                            "chords as the slice's own result; nothing reads it")
+#: The floor of the steady-state check (recorded with it where the floor is not the default one).
+STEADY_STATE_CHECK_FLOOR_NOTE = ("the check's steady state is made with the same q floor variant as the series' "
+                                 "intervals (the same current-model settings: floor_state, fraction, mixing, edge); "
+                                 "with floor_state 'corrected' and zero corrections the corrected state is the model "
+                                 "state")
 #: Which slices the steady-state check is made at (``SeriesSettings.steady_state_check_every``).
 STEADY_STATE_CHECK_CADENCE_RULE = ("made at the first slice, at every steady_state_check_every-th slice after it "
                                    "(slice index a multiple of it) and at the last slice of the series; 1: every slice")
@@ -2290,13 +2295,20 @@ def steady_state_check_skipped(s):
 
 def _steady_state_check(fm, sl, cfg, s, params):
     """RECORD (``steady_state_check``, on by default; steers nothing): :func:`steady_state_check` of the slice with
-    the series' first-slice core treatment, the slice's own inputs and Ip target.  A numerical failure is recorded."""
+    the series' first-slice core treatment, the slice's own inputs and Ip target.  The q floor is the variant of the
+    series' intervals (the same ``cfg``: floor_state, fraction, mixing, edge), recorded as ``floor_variant`` where it is
+    not the default floor (:data:`STEADY_STATE_CHECK_FLOOR_NOTE`).  A numerical failure is recorded."""
     try:
         ms = sl.measurements
         if ms is None or "mse" not in ms.groups:
             return dict(computed=False, reason="no MSE group at this slice")
         cfg_ss = dataclasses.replace(cfg, core_relaxation=FIRST_SLICE_CORE[s.sawtooth])
-        return steady_state_check(fm, sl.kinetics, sl.sources, cfg_ss, params, ms, f"{sl.label}:steady_check")
+        rec = steady_state_check(fm, sl.kinetics, sl.sources, cfg_ss, params, ms, f"{sl.label}:steady_check")
+        if floor_settings_record(cfg_ss):
+            # the floor variant of the check's steady state: the intervals' own (the same cfg), recorded where it is
+            # not the default floor
+            rec["floor_variant"] = dict(floor_settings_record(cfg_ss), note=STEADY_STATE_CHECK_FLOOR_NOTE)
+        return rec
     except _fit.RECORD_ERRORS as exc:  # a record's numerical failure never ends a series; others raise
         return dict(computed=False, reason=f"{type(exc).__name__}: {exc}"[:300])
 

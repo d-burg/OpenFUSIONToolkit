@@ -108,3 +108,29 @@ def test_series_wrapper_uses_the_first_slice_core(monkeypatch):
     rec = SE._steady_state_check(fm, sl, CM.CurrentModelSettings(r0=1.0), SE.SeriesSettings(sawtooth="off"),
                                  dict(CM.DEFAULT_PARAMS))
     assert rec["computed"] is True and seen[1]["core"] == SE.FIRST_SLICE_CORE["off"] == "none"
+
+
+def test_series_wrapper_uses_the_floor_variant_of_the_intervals(monkeypatch):
+    """The check's steady state is made with the q floor variant of the series' intervals (the same current-model
+    settings): on the corrected state with fraction 0.8 and tapered mixing it is assembled with those settings and the
+    record says so; the default floor records nothing of it."""
+    seen = []
+
+    def consistent(fm, kin, src, params, cfg, label="", **kw):
+        seen.append(cfg)
+        fm.n_solves += 1
+        return CM.ConsistentResult(True, "consistent", 1, {}, {}, SimpleNamespace(stats={}), {}, 0.0)
+
+    monkeypatch.setattr(SE._cm, "consistent_solve", consistent)
+    monkeypatch.setattr(SE, "mse_by_radius", lambda fm, ms: dict(state=fm.state))
+    fm = FakeFM()
+    sl = SimpleNamespace(measurements=fm.ms, kinetics=None, sources=None, label="s1")
+    cfg = CM.CurrentModelSettings(r0=1.0, floor_state="corrected", floor_fraction=0.8, floor_fraction_mixing="tapered")
+    rec = SE._steady_state_check(fm, sl, cfg, SE.SeriesSettings(), dict(CM.DEFAULT_PARAMS))
+    c = seen[0]
+    assert (c.core_relaxation, c.floor_state, c.floor_fraction, c.floor_fraction_mixing) == ("q_floor", "corrected",
+                                                                                             0.8, "tapered")
+    assert SE.floor_options(c) == SE.floor_options(cfg)
+    assert rec["floor_variant"]["floor_state"] == "corrected" and rec["floor_variant"]["floor_fraction"] == 0.8
+    plain = SE._steady_state_check(fm, sl, CM.CurrentModelSettings(r0=1.0), SE.SeriesSettings(), dict(CM.DEFAULT_PARAMS))
+    assert "floor_variant" not in plain

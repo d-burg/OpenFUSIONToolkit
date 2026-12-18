@@ -1283,6 +1283,10 @@ def _run_series(fm, slices, cfg, settings=None, start_psi=None, initial_profiles
     """:func:`run_series` inside its speed scope."""
     s = settings or SeriesSettings()
     check_series_settings(s)          # again at the start: a settings object changed after it was built
+    if s.initial_fit is None:
+        # set to None after the settings were built: resolved before any solve as when they are built (the
+        # single-slice defaults), on a copy (the caller's object is not changed)
+        s = dataclasses.replace(s, initial_fit=_fit.FitSettings())
     check_series_model_settings(cfg, s)  # the single-slice core options a series does not carry yet
     t_all = time.perf_counter()
     n_solves0 = fm.n_solves

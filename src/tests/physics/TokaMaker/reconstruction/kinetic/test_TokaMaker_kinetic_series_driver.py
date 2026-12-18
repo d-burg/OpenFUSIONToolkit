@@ -900,11 +900,13 @@ def test_each_slice_is_solved_with_its_own_F0(monkeypatch):
 
 
 # ============================================================== first slice: fit status, strength, measured crashes
-def _initial_fit_series(monkeypatch, status, policy="refuse", sawtooth="off", initial_fit=None, s_press=None):
+def _initial_fit_series(monkeypatch, status, policy="refuse", sawtooth="off", initial_fit=None, s_press=None,
+                        settings_out=None):
     """Series with ``initial="mse_fit"`` whose first-slice fit is mocked: it ends with ``status`` at the steady state
     of the slice's geometry (the periodic crash train of the original is not in this build: ``sawtooth="off"``).
     With ``s_press`` given and ``s_press`` in the fit's free set it returns that value as the fitted pressure
-    factor."""
+    factor.  ``settings_out`` (a list): the series settings are appended to it and their ``initial_fit`` is set to
+    None after they are built."""
     lag = _lag()
     fm = FakeFM(dict(pred=lag))
     st0 = _steady(lag, IP0)
@@ -912,7 +914,7 @@ def _initial_fit_series(monkeypatch, status, policy="refuse", sawtooth="off", in
     seen = {}
 
     def reconstruct(fm_, kin, src, cfg, settings, params0=None, initial_profiles=None, label="", **kw):
-        seen.update(free=tuple(settings.free), cfg=cfg, params0=dict(params0))
+        seen.update(free=tuple(settings.free), cfg=cfg, params0=dict(params0), settings=settings)
         names = [f"a_corr_{k}" for k in range(3)] + (["s_press"] if "s_press" in settings.free else [])
         center = dict(res=_result(lag, st0), snap=dict(key="pred"), probe_correction=np.zeros(0))
         params = dict(a_corr=(0.0, 0.0, 0.0))
@@ -928,8 +930,24 @@ def _initial_fit_series(monkeypatch, status, policy="refuse", sawtooth="off", in
     monkeypatch.setattr(SE._fit, "reconstruct", reconstruct)
     s = SE.SeriesSettings(initial="mse_fit", sawtooth=sawtooth, initial_fit_nonconverged=policy, filter=False,
                           initial_fit=initial_fit)
+    if settings_out is not None:
+        s.initial_fit = None
+        settings_out.append(s)
     out = SE.run_series(fm, _slices(np.arange(3) * 0.02, np.full(3, IP0)), _cfg(), s)
     return out, seen
+
+
+def test_initial_fit_set_to_none_after_the_settings_were_built_is_resolved_before_any_solve(monkeypatch):
+    """``SeriesSettings.initial_fit = None`` set after the settings were built means what it means when they are
+    built: the single-slice defaults, resolved before the first-slice fit (which then runs with them, and the series
+    with it) on a copy of the settings; the caller's object is not changed, and the series record states the
+    resolved settings, as for settings built with None."""
+    given = []
+    out, seen = _initial_fit_series(monkeypatch, "converged", settings_out=given)
+    assert seen["settings"] == FIT.FitSettings() and out["status"] == "completed"
+    assert given[0].initial_fit is None
+    ref, _ = _initial_fit_series(monkeypatch, "converged")
+    assert out["settings"]["initial_fit"] is not None and out["settings"] == ref["settings"]
 
 
 def _auto_start(monkeypatch, groups, initial="auto", status="converged"):

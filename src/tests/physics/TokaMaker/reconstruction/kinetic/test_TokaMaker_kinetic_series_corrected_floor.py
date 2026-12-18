@@ -72,7 +72,7 @@ def _closure(lag, cfg, ip, a_eta, amps=AMPS):
     return CurrentState(rf, st.psi, st.psi_boundary, 0.0), bool(rec["acted"])
 
 
-def _series(monkeypatch, cfg, ip, a_eta, refit=None, ip_sign=1.0, f0_sign=1.0, n=4, ips=None):
+def _series(monkeypatch, cfg, ip, a_eta, refit=None, ip_sign=1.0, f0_sign=1.0, n=4, ips=None, check=False):
     """A series of ``n`` slices (Ip ``ip`` each, or ``ips``) from a mocked first-slice fit with corrections ``AMPS`` and
     the correction term ``a_eta`` whose center is the single-slice state on the corrected floor; a filter fit at every
     later slice that returns ``refit = (amps, ip_rel, a_eta)`` when given (its center evaluated as the fit evaluates
@@ -115,7 +115,7 @@ def _series(monkeypatch, cfg, ip, a_eta, refit=None, ip_sign=1.0, f0_sign=1.0, n
     monkeypatch.setattr(SE._cm, "consistent_solve", consistent)
     monkeypatch.setattr(SE._fit, "reconstruct", reconstruct)
     SD._no_core_effect_record(monkeypatch)
-    s = SE.SeriesSettings(initial="mse_fit", steady_state_check=False, filter=refit is not None,
+    s = SE.SeriesSettings(initial="mse_fit", steady_state_check=check, filter=refit is not None,
                           filter_fit=SE._fit.FitSettings(anchor_follow=False))
     ips = np.full(n, ip) if ips is None else np.asarray(ips, float)
     slices = SD._slices(np.arange(n) * 0.015, ip_sign * ips, F0s=[F0] * n)

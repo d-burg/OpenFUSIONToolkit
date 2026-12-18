@@ -100,8 +100,8 @@ stated to the solver) is used.  Every slice record says which it used (``pressur
 ``carried`` with the slice it came from, ``default`` or ``held``).  The pressure factor may thus change over a
 discharge, and the series record carries it per slice with its uncertainty (``pressure_factor_fit`` in every slice
 record, ``pressure_factor_trace`` in the series result).  EXPLICIT OPTION ``pressure_factor_hold=True`` (:data:`PRESSURE_FACTOR_HOLD_RULE`): where the
-first-slice fit frees ``s_press``, its value is HELD for the whole series -- every prediction slice, every filter
-fit's starting point and every fixed-parameter use (the steady-state check) take it, as the bootstrap multiplier
+first-slice fit frees ``s_press``, its value is HELD for the whole series -- every prediction slice and every filter
+fit's starting point take it (the steady-state check does not: it is unfitted), as the bootstrap multiplier
 ``s_bs`` of the first-slice fit is held; a filter fit that frees ``s_press`` refits it at its slice under the same
 prior, starting from the held value, and an absorbed value applies to that slice only (not carried).  Every slice
 record carries the assembly's ``pressure_factor`` record and ``pressure_factor_carry`` (the held value and its
@@ -215,8 +215,9 @@ since the first slice per function (``standing_correction_change``: in units of 
 plain flag where a magnitude exceeds :data:`STANDING_CHANGE_REPORT_LEVEL` -- a REPORTING level for the reader, not an
 acceptance criterion).
 Steady-state input check (``steady_state_check``, ON by default, a RECORD that steers nothing; it costs a pass loop
-per checked slice): the slice's unfitted model steady state (the single-slice core treatment, no corrections, the
-slice's own inputs) scored on the MSE chords by radius (:data:`MSE_RADIAL_CLASSES_M`, :func:`steady_state_check`) next
+per checked slice): the slice's unfitted model steady state (the single-slice core treatment, the unfitted parameters
+on every slice -- no corrections, no core conductivity correction, pressure factor 1, no Ip offset --, the slice's own
+inputs and its reference boundary as the anchor target) scored on the MSE chords by radius (:data:`MSE_RADIAL_CLASSES_M`, :func:`steady_state_check`) next
 to the slice's own result; the solver is restored afterwards and the series continues from the slice's own result.
 It is made at the first slice, at every ``steady_state_check_every``-th slice after it and at the last slice
 (:data:`STEADY_STATE_CHECK_CADENCE_RULE`); a consistent slice where it is not made records that it was skipped
@@ -229,7 +230,8 @@ The core conductivity correction in a series (:data:`CORE_CONDUCTIVITY_SERIES_RU
 filter fit -- under the single-slice prior, starting from the carried value, with no link between slices.  The value of
 the most recent fitted slice (the first-slice fit or an absorbed filter fit) is carried in the prediction's parameters
 and sets the conductivity at BOTH ends of the next interval (each end on its own geometry), of every steady state the
-series makes (the first slice's standing part, a filter trial's single-slice states) and of the steady-state check; a
+series makes (the first slice's standing part, a filter trial's single-slice states), not of the unfitted
+steady-state check; a
 filter trial's departure of ``a_eta`` from the carried value acts through the single-slice states, as every other
 parameter.  A series of identical slices therefore stands still on the single-slice state with ``a_eta``.  Where no
 fit frees it and no starting parameter carries it, nothing of it is in the series (the plain conductivity of each
@@ -390,8 +392,9 @@ STANDING_CHANGE_REPORT_LEVEL = 3.0
 #: Radial classes of the MSE chords in the ``steady_state_check`` record: edges of ``|R_chord - R_axis|`` [m] (core
 #: below the first, mid between, outer above the second); a reporting convention of that record only.
 MSE_RADIAL_CLASSES_M = (0.15, 0.35)
-STEADY_STATE_CHECK_NOTE = ("a record for the reader: the slice's model steady state with no fit, scored on the same "
-                           "chords as the slice's own result; nothing reads it")
+STEADY_STATE_CHECK_NOTE = ("a record for the reader: the slice's model steady state with no fit (the unfitted "
+                           "parameters on every slice, the slice's reference boundary as the anchor target), scored on "
+                           "the same chords as the slice's own result; nothing reads it")
 #: The floor of the steady-state check (recorded with it where the floor is not the default one).
 STEADY_STATE_CHECK_FLOOR_NOTE = ("the check's steady state is made with the same q floor variant as the series' "
                                  "intervals (the same current-model settings: floor_state, fraction, mixing, edge); "
@@ -1424,9 +1427,9 @@ def _run_series(fm, slices, cfg, settings=None, start_psi=None, initial_profiles
         cce0 = fr.record.get("correction_core_effect")
         branch0 = fr.record.get("floor_branch_record")
         params0 = fr.params
-        # the first slice's steady-state check, made on the fit's starting parameters after the fit (the solver is
-        # restored to the fit's center afterwards; its solves are stated in its record)
-        ssc0 = (_steady_state_check(fm, sl0, cfg, s, p_relaxed) if s.steady_state_check else
+        # the first slice's steady-state check, made after the fit with the unfitted parameters on the reference
+        # boundary (the solver is restored to the fit's center afterwards; its solves are stated in its record)
+        ssc0 = (_steady_state_check(fm, sl0, cfg, s) if s.steady_state_check else
                 dict(computed=False, reason="switched off (steady_state_check=False)"))
     else:
         state_fn0 = None
@@ -1714,7 +1717,7 @@ def _run_series(fm, slices, cfg, settings=None, start_psi=None, initial_profiles
         if s.steady_state_check and res.converged:
             # a record (module docstring); the solver is restored to the slice's own result afterwards; at a slice
             # the cadence skips, the record says so
-            rec["steady_state_check"] = (_steady_state_check(fm, sl, cfg, s, p_pred)
+            rec["steady_state_check"] = (_steady_state_check(fm, sl, cfg, s)
                                          if s.steady_state_check_at(k, len(slices)) else
                                          steady_state_check_skipped(s))
         w = _sawtooth_warning(s, res, float(tp), float(t1), holder.get("events", []))
@@ -2324,8 +2327,11 @@ def steady_state_check(fm, kin, src, cfg, params, ms, label):
     own inputs and Ip target -- scored on the MSE chords by radius (:func:`mse_by_radius`), next to the score of the
     solver's present state (the slice's own result).  The solver's state and probe correction are restored afterwards
     to the state found on entry.  Its solves are counted on the forward model as every solve is and stated here
-    (``n_solves``); callers take their own counts before it.  A numerical failure
-    (:data:`.fit.RECORD_ERRORS`) is recorded; other errors raise."""
+    (``n_solves``); callers take their own counts before it.  The steady state is solved on the slice's reference
+    boundary as the anchor target (a target moved by a fit is put back afterwards; ``anchor_target``).  Recorded with it:
+    the parameters evaluated (``parameters``, in full), the core record of its assembly (``core``: whether the
+    check's own floor acted, its region) and ``q_0_abs`` (|q_0|; ``q_0`` is the solver's signed value, the sign of
+    B_T in its frame).  A numerical failure (:data:`.fit.RECORD_ERRORS`) is recorded; other errors raise."""
     try:
         if ms is None or "mse" not in ms.groups:
             return dict(computed=False, reason="no MSE group at this slice")
@@ -2333,15 +2339,29 @@ def steady_state_check(fm, kin, src, cfg, params, ms, label):
         snap, pc = fm.snapshot(), fm.probe_correction.copy()
         n0, t0 = fm.n_solves, time.perf_counter()
         p = dict(params, a_corr=(0.0,) * _cm.N_CORRECTIONS)
+        target = None
+        if hasattr(fm, "anchor_target") and hasattr(fm, "set_anchor_target"):
+            t_now = fm.anchor_target()
+            if not np.array_equal(t_now, np.asarray(fm.reference_boundary, float)):
+                target = t_now
         try:
+            if target is not None:
+                fm.set_anchor_target(fm.reference_boundary)
             r = _cm.consistent_solve(fm, kin, src, p, cfg, label=label)
             ss = mse_by_radius(fm, ms) if r.converged else None
             stats = (r.solve.stats if r.solve is not None else {}) or {}
-            st = dict(status=r.status, l_i=stats.get("l_i"), q_0=stats.get("q_0"), steady_state=ss)
+            q0 = stats.get("q_0")
+            st = dict(status=r.status, l_i=stats.get("l_i"), q_0=q0, steady_state=ss,
+                      q_0_abs=None if q0 is None else abs(float(q0)),
+                      core=(r.assembly or {}).get("core"))
         finally:
             fm.restore(snap)
             fm.probe_correction = pc
+            if target is not None:
+                fm.set_anchor_target(target)
         return dict(computed=True, own=own, **st, n_solves=fm.n_solves - n0, wall_s=round(time.perf_counter() - t0, 2),
+                    parameters=_cm.full_params(p),
+                    anchor_target=dict(used="the slice's reference boundary", moved_target_put_back=target is not None),
                     note=STEADY_STATE_CHECK_NOTE)
     except _fit.RECORD_ERRORS as exc:  # a record's numerical failure never ends a fit or a series; others raise
         return dict(computed=False, reason=f"{type(exc).__name__}: {exc}"[:300])
@@ -2355,17 +2375,19 @@ def steady_state_check_skipped(s):
                        f"(steady_state_check_every = {int(s.steady_state_check_every)})")
 
 
-def _steady_state_check(fm, sl, cfg, s, params):
+def _steady_state_check(fm, sl, cfg, s):
     """RECORD (``steady_state_check``, on by default; steers nothing): :func:`steady_state_check` of the slice with
-    the series' first-slice core treatment, the slice's own inputs and Ip target.  The q floor is the variant of the
-    series' intervals (the same ``cfg``: floor_state, fraction, mixing, edge), recorded as ``floor_variant`` where it is
-    not the default floor (:data:`STEADY_STATE_CHECK_FLOOR_NOTE`).  A numerical failure is recorded."""
+    the series' first-slice core treatment, the slice's own inputs and Ip target, on every slice with the unfitted
+    parameters (``{}``: no corrections, no core conductivity correction, pressure factor 1, no Ip offset) and the
+    slice's reference boundary as the anchor target (:data:`STEADY_STATE_CHECK_NOTE`).  The q floor is the variant of
+    the series' intervals (the same ``cfg``: floor_state, fraction, mixing, edge), recorded as ``floor_variant`` where
+    it is not the default floor (:data:`STEADY_STATE_CHECK_FLOOR_NOTE`).  A numerical failure is recorded."""
     try:
         ms = sl.measurements
         if ms is None or "mse" not in ms.groups:
             return dict(computed=False, reason="no MSE group at this slice")
         cfg_ss = dataclasses.replace(cfg, core_relaxation=FIRST_SLICE_CORE[s.sawtooth])
-        rec = steady_state_check(fm, sl.kinetics, sl.sources, cfg_ss, params, ms, f"{sl.label}:steady_check")
+        rec = steady_state_check(fm, sl.kinetics, sl.sources, cfg_ss, {}, ms, f"{sl.label}:steady_check")
         if floor_settings_record(cfg_ss):
             # the floor variant of the check's steady state: the intervals' own (the same cfg), recorded where it is
             # not the default floor

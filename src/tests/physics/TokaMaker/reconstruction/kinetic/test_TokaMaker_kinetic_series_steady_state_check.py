@@ -102,11 +102,10 @@ def test_series_wrapper_uses_the_first_slice_core(monkeypatch):
     fm = FakeFM()
     sl = SimpleNamespace(measurements=fm.ms, kinetics=None, sources=None, label="s3")
     cfg = CM.CurrentModelSettings(r0=1.0, core_relaxation="none")
-    rec = SE._steady_state_check(fm, sl, cfg, SE.SeriesSettings(), dict(CM.DEFAULT_PARAMS))
+    rec = SE._steady_state_check(fm, sl, cfg, SE.SeriesSettings())
     assert rec["computed"] is True and seen[0]["core"] == SE.FIRST_SLICE_CORE["q_floor"]
     assert seen[0]["label"] == "s3:steady_check" and fm.state == "fit-final"
-    rec = SE._steady_state_check(fm, sl, CM.CurrentModelSettings(r0=1.0), SE.SeriesSettings(sawtooth="off"),
-                                 dict(CM.DEFAULT_PARAMS))
+    rec = SE._steady_state_check(fm, sl, CM.CurrentModelSettings(r0=1.0), SE.SeriesSettings(sawtooth="off"))
     assert rec["computed"] is True and seen[1]["core"] == SE.FIRST_SLICE_CORE["off"] == "none"
 
 
@@ -126,11 +125,98 @@ def test_series_wrapper_uses_the_floor_variant_of_the_intervals(monkeypatch):
     fm = FakeFM()
     sl = SimpleNamespace(measurements=fm.ms, kinetics=None, sources=None, label="s1")
     cfg = CM.CurrentModelSettings(r0=1.0, floor_state="corrected", floor_fraction=0.8, floor_fraction_mixing="tapered")
-    rec = SE._steady_state_check(fm, sl, cfg, SE.SeriesSettings(), dict(CM.DEFAULT_PARAMS))
+    rec = SE._steady_state_check(fm, sl, cfg, SE.SeriesSettings())
     c = seen[0]
     assert (c.core_relaxation, c.floor_state, c.floor_fraction, c.floor_fraction_mixing) == ("q_floor", "corrected",
                                                                                              0.8, "tapered")
     assert SE.floor_options(c) == SE.floor_options(cfg)
     assert rec["floor_variant"]["floor_state"] == "corrected" and rec["floor_variant"]["floor_fraction"] == 0.8
-    plain = SE._steady_state_check(fm, sl, CM.CurrentModelSettings(r0=1.0), SE.SeriesSettings(), dict(CM.DEFAULT_PARAMS))
+    plain = SE._steady_state_check(fm, sl, CM.CurrentModelSettings(r0=1.0), SE.SeriesSettings())
     assert "floor_variant" not in plain
+
+
+# ============================================================== unfitted parameters, reference boundary, on every slice
+class _MovedTargetFM(FakeFM):
+    """:class:`FakeFM` with an anchor target moved off the slice's reference boundary (by a fit)."""
+
+    def __init__(self):
+        super().__init__()
+        self.reference_boundary = np.zeros((8, 2))
+        self.target = self.reference_boundary + 0.01
+
+    def anchor_target(self):
+        return self.target.copy()
+
+    def set_anchor_target(self, b):
+        self.target = np.array(b, float)
+
+
+def test_series_check_solves_the_unfitted_state_on_the_reference_boundary_and_puts_everything_back(monkeypatch):
+    """The series' check evaluates the unfitted parameters (no corrections, no core conductivity correction, pressure
+    factor 1, no Ip offset) with the slice's reference boundary as the anchor target; the moved target, the solver's
+    state and its probe correction are put back afterwards, also after a raising solve.  The record states the
+    parameters evaluated in full, the core record of the check's own assembly (whether its floor acted) and |q_0|
+    (the solver's q_0 carries the sign of B_T)."""
+    seen = []
+    core = dict(core_relaxation="q_floor", acted=True, rho_floor=0.3)
+
+    def consistent(fm_, kin, src, params, cfg, label="", **kw):
+        seen.append(dict(params=dict(params), target=fm_.anchor_target()))
+        fm_.state, fm_.probe_correction = label, np.array([9.0, 9.0])
+        fm_.n_solves += 2
+        return CM.ConsistentResult(True, "consistent", 3, dict(core=core), {},
+                                   SimpleNamespace(stats={"l_i": 0.8, "q_0": -1.1}), {}, 0.0)
+
+    monkeypatch.setattr(SE._cm, "consistent_solve", consistent)
+    monkeypatch.setattr(SE, "mse_by_radius", lambda fm, ms: dict(state=fm.state))
+    fm = _MovedTargetFM()
+    moved = fm.anchor_target()
+    sl = SimpleNamespace(measurements=fm.ms, kinetics=None, sources=None, label="s2")
+    rec = SE._steady_state_check(fm, sl, CM.CurrentModelSettings(r0=1.0), SE.SeriesSettings())
+    assert seen[0]["params"] == dict(a_corr=(0.0,) * CM.N_CORRECTIONS)
+    assert np.array_equal(seen[0]["target"], fm.reference_boundary)
+    assert np.array_equal(fm.anchor_target(), moved) and fm.state == "fit-final"
+    assert np.array_equal(fm.probe_correction, [1.0, 2.0])
+    assert rec["parameters"] == CM.full_params({}) and "a_eta" not in rec["parameters"]
+    assert rec["core"] == core and rec["q_0"] == -1.1 and rec["q_0_abs"] == 1.1
+    assert rec["anchor_target"]["moved_target_put_back"] is True
+    # a raising solve: everything is put back as well
+    monkeypatch.setattr(SE._cm, "consistent_solve", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("injected")))
+    rec = SE._steady_state_check(fm, sl, CM.CurrentModelSettings(r0=1.0), SE.SeriesSettings())
+    assert rec["computed"] is False and "injected" in rec["reason"]
+    assert np.array_equal(fm.anchor_target(), moved) and fm.state == "fit-final"
+
+
+def test_series_check_takes_the_unfitted_parameters_on_every_slice(monkeypatch):
+    """In a series whose first-slice fit and filter fits carry corrections and a core conductivity correction, the
+    check of every slice (the first and the later ones) is handed the unfitted parameters, never the prediction's;
+    with the check on, every other entry of the series record is that of the check off."""
+    import test_TokaMaker_kinetic_series_corrected_floor as CF
+    handed = []
+    ms = FakeFM().ms
+    real = SE._steady_state_check
+
+    def with_mse(fm_, sl, cfg, s, *more):           # the mocked slices have no measurements: give them MSE chords
+        return real(fm_, SimpleNamespace(measurements=ms, kinetics=sl.kinetics, sources=sl.sources, label=sl.label),
+                    cfg, s, *more)
+
+    def spy(fm_, kin, src, cfg, params, ms_, label):
+        handed.append(dict(label=label, params=dict(params)))
+        return dict(computed=True, spy=label)
+
+    monkeypatch.setattr(SE, "_steady_state_check", with_mse)
+    monkeypatch.setattr(SE, "steady_state_check", spy)
+    cfg = CF._cfg()
+    on = CF._series(monkeypatch, cfg, CF.SD.IP0, CF.ETA, refit=(CF.AMPS, 0.0, CF.ETA), n=3, check=True)[0]
+    assert [h["label"] for h in handed] == ["s0:steady_check", "s1:steady_check", "s2:steady_check"]
+    assert all(h["params"] == {} for h in handed), handed
+    assert all(r["steady_state_check"]["computed"] for r in on["slices"])
+    off = CF._series(monkeypatch, cfg, CF.SD.IP0, CF.ETA, refit=(CF.AMPS, 0.0, CF.ETA), n=3)[0]
+
+    def strip(x):
+        if isinstance(x, dict):
+            return {k: strip(v) for k, v in x.items() if "wall" not in k and k not in ("steady_state_check", "settings")}
+        if isinstance(x, list):
+            return [strip(v) for v in x]
+        return x
+    assert repr(strip(on)) == repr(strip(off))

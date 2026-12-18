@@ -606,7 +606,7 @@ def _series_with_check_cadence(monkeypatch, n, **skw):
     _install(monkeypatch, fm, st0, lambda f: f.lags["pred"])
     called = []
 
-    def check(fm_, sl, cfg, s, params):
+    def check(fm_, sl, cfg, s):
         called.append(sl.label)
         return dict(computed=True, value=sl.label)
 

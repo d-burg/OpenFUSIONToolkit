@@ -96,7 +96,7 @@ from .fetch import (BEAM_FIELDS, BEAM_NAMES, BEAM_TIME_UNIT, OPEN_A_CONNECTION, 
                     Connection, FetchError, FetchPlan, Node, compose_copy, compose_fetch, fetch_discharge, load_pull,
                     request_nodes, run_command, run_fetch)
 from .fit_inputs import (COIL_TURN_CONVERSIONS, FAST_ION_SOURCES, FIT_KINDS, IP_SIGMA_SOURCES, KINETIC_PARTS,
-                         GFILE_COCOS_BY_IP_SIGN, AnchorDirectionRefused, PROFILE_FALLBACKS,
+                         GFILE_COCOS_BY_IP_SIGN, AnchorDirectionRefused, MseErKfileRefused, PROFILE_FALLBACKS,
                          TRANSPORT_DRIVEN_CURRENTS, TransportCodeNotCovered, TransportCodeRefused,
                          coil_turns_check, discharge_orientation, efit_averaging_window, kinetic_inputs,
                          linear_time_coverage, nearest_stored_time, TIE_ROUNDOFF_S, slice_tables, to_constraints,
@@ -150,7 +150,7 @@ __all__ = [
     "transport_code_profile_consistency", "FAST_ION_PRESSURE_SCALING", "FAST_ION_SOURCES",
     "transport_code_good_times", "transport_code_slice_against_run",
     "TRANSPORT_DRIVEN_CURRENTS", "PROFILE_FALLBACKS", "TransportCodeNotCovered", "TransportCodeRefused",
-    "efit_averaging_window", "GFILE_COCOS_BY_IP_SIGN", "AnchorDirectionRefused", "MSE_SIGMA_SOURCES", "mse_sigma_of",
+    "efit_averaging_window", "GFILE_COCOS_BY_IP_SIGN", "AnchorDirectionRefused", "MseErKfileRefused", "MSE_SIGMA_SOURCES", "mse_sigma_of",
     "mse_sigma_rescore",
     # kinetic inputs: profiles, beams, E_r of the MSE chords, the run's g-file
     "KINETIC_PARTS", "profiles_at", "profile_fit_points_at", "ida_lite_profiles", "IDA_LITE_VARIABLES", "IdaLiteNotCovered",

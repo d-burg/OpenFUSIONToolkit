@@ -94,6 +94,30 @@ def test_series_takes_the_mse_er_source(tmp_path, device):
     assert [e["setup"].record["mse_er_source"]["value"] for e in fd.slices] == ["ida_lite", "ida_lite"]
 
 
+def test_series_kfile_er_route_refused_before_any_solve(tmp_path, device, monkeypatch):
+    '''On the k-file E_r route a series whose discharge file holds no switch-on k-file at a slice time is refused
+    before the first solve, every such slice time listed with the refusal that names the fetch and the explicit
+    option; no reconstruction is made.'''
+    path = _fetch(tmp_path, device)
+    ins = kf.inputs(tmp_path)
+    cap = _fake_series(monkeypatch)
+    out = tmp_path / "s"
+    fs = d3d.fit_kinetic_series(path, TIMES, out_dir=str(out), mse_er_source="efit_kfile", **ins)
+    assert fs.status == "refused_inputs" and cap == {}
+    bad = fs.record["refusal"]["slices"]
+    assert [e["time_s"] for e in bad] == list(TIMES)
+    for e in bad:
+        assert e["refusal"]["class"] == "KineticInputMissing" and e["refusal"]["stage"] == "measurements"
+        assert "fetch_mse_er_kfiles" in e["refusal"]["message"] and "mse_er_source='ida_lite'" in e["refusal"]["message"]
+    assert json.load(open(out / "series_record.json"))["status"] == "refused_inputs"
+    # a switch-on k-file at the first time only: the second slice alone is listed, still before any solve
+    d3d.fetch_mse_er_kfiles(5, path, kf.sfile.conn(tmp_path), times=[TIMES[0]], efit_tree=kf.TREE,
+                            execute=kf.kinetic_host())
+    fs = d3d.fit_kinetic_series(path, TIMES, out_dir=str(tmp_path / "s2"), mse_er_source="efit_kfile", **ins)
+    assert fs.status == "refused_inputs" and cap == {}
+    assert [e["time_s"] for e in fs.record["refusal"]["slices"]] == [TIMES[1]]
+
+
 def test_repeated_inputs_at_several_series_times(tmp_path, device, monkeypatch):
     '''input_times: the inputs of one stored time at several series times (a series that should stand still): every
     slice takes the inputs of that time; the slice handed to the front end carries the series time as its measurement

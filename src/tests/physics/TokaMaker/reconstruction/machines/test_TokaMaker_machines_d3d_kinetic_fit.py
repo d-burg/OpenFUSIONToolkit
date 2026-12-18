@@ -1351,8 +1351,8 @@ def test_profile_fits_without_ida_lite(tmp_path, device):
     plain.parent.mkdir()
     plain.write_text(kfile_text(base._in1(ITIME=[2510.0], ISHOT=[5.0]), base._ins()))
     d3d.add_kfile(bare, 5, str(plain), source=TREE)
-    with pytest.raises(ValueError, match="no k-file of EFIT run 'MYEFIT' with EFIT's MSE E_r switch on .*of the "
-                                         "other kind.*profile_tree"):
+    with pytest.raises(d3d.KineticInputMissing, match="no k-file of EFIT run 'MYEFIT' with EFIT's MSE E_r switch on .*"
+                                                      "of the other kind.*fetch_mse_er_kfiles"):
         d3d.fit_kinetic_slice(bare, T, setup_only=True, profile_source="profile_fits", **ins)
     # a switch-on k-file in which EFIT applied no correction (no CER data: TGAMMA = TGAMMAUNCOR)
     flat = tmp_path / "flat" / "k000005.02510"
@@ -1520,6 +1520,54 @@ def test_mse_er_source_apart_from_the_profile_source(tmp_path, device, monkeypat
     assert k.record["mse_er_correction"]["route"] == "EFIT's own (k-file with MSE_USECER = 1)"
     assert k.record["kinetics"]["ida_lite"] is not None and k.record["profile_source"] == "ida_lite"
     assert not np.array_equal(sk.measurements.groups["mse"].measured, sd.measurements.groups["mse"].measured)
+
+
+def test_kfile_er_route_refused_without_its_kfile(tmp_path, device, fake_fit, monkeypatch):
+    '''mse_er_source="efit_kfile" on a discharge file without a switch-on k-file at the slice, or with one that fails
+    the route's checks (EFIT applied no correction), is refused before any solve (KineticInputMissing, stage
+    "measurements"), with a message that names the fetch of the switch-on k-files and the explicit IDA-lite option
+    (with the profile fits: that the IDA-lite E_r is not taken there); nothing is used in its place.'''
+    path = fetch(tmp_path, device)[0]                                  # the bit rules' k-file only (today's files)
+    ins = inputs(tmp_path)
+
+    def no_solve(self, *a, **k):
+        raise AssertionError("a solve was reached")
+    monkeypatch.setattr(_FakeRecon, "run", no_solve)
+    with pytest.raises(d3d.KineticInputMissing) as ex:
+        d3d.fit_kinetic_slice(path, T, mse_er_source="efit_kfile", **ins)
+    m = str(ex.value)
+    assert m.startswith("mse_er_source='efit_kfile' takes EFIT's own E_r-corrected MSE from the switch-on k-file")
+    assert "no k-file of EFIT run 'MYEFIT' with EFIT's MSE E_r switch on (MSE_USECER = 1) at t = 2.51 s" in m
+    assert "fetch_mse_er_kfiles(<discharge>, <discharge file>, <connection>, times=[...])" in m
+    assert "or fit with mse_er_source='ida_lite' (the IDA-lite file's E_r, an explicit option)" in m
+    assert m.endswith("nothing is used in its place")
+    out = tmp_path / "r"
+    fit = d3d.fit_kinetic_slice(path, T, mse_er_source="efit_kfile", on_refusal="record", out_dir=str(out), **ins)
+    assert fit.status == "refused_inputs" and fit.result is None and fit.gfile is None
+    assert fit.record["refusal"] == {"class": "KineticInputMissing", "message": m, "stage": "measurements"}
+    assert json.load(open(out / "record.json"))["status"] == "refused_inputs"
+    assert sorted(os.listdir(out)) == ["record.json"]
+    # a switch-on k-file in which EFIT applied no correction: refused the same way
+    flat = tmp_path / "flat" / N2510
+    flat.parent.mkdir()
+    flat.write_text(efit_er_kfile_text(base._in1(ITIME=[2510.0], ISHOT=[5.0]), tgamma=TGAMMA_RAW))
+    d3d.add_kfile(path, 5, str(flat), source=TREE, item="kfiles_mse_er")
+    with pytest.raises(d3d.KineticInputMissing, match="correction was not applied .*fetch_mse_er_kfiles.*"
+                                                      "mse_er_source='ida_lite'"):
+        d3d.fit_kinetic_slice(path, T, mse_er_source="efit_kfile", **ins)
+    # the profile fits: the IDA-lite E_r is named as not taken there
+    bare = str(tmp_path / "b.h5")                                  # profile fits, the bit rules' k-file only
+    d3d.fetch_discharge(5, bare, sfile.conn(tmp_path), efit_tree=TREE, device=device, mse=True, equilibrium=True,
+                        beam_tree="NB", profile_tree="PROF", execute=kinetic_host())
+    plain = tmp_path / "plain" / N2510
+    plain.parent.mkdir()
+    plain.write_text(kfile_text(base._in1(ITIME=[2510.0], ISHOT=[5.0]), base._ins()))
+    d3d.add_kfile(bare, 5, str(plain), source=TREE)
+    with pytest.raises(d3d.KineticInputMissing, match="fetch_mse_er_kfiles.*or use the IDA-lite profiles with "
+                                                      "mse_er_source='ida_lite'.*not taken with the profile fits"):
+        d3d.fit_kinetic_slice(bare, T, profile_source="profile_fits", **dict(ins, ida_lite=None))
+    # the IDA-lite E_r, named explicitly, still sets up on the file without a switch-on k-file
+    assert d3d.fit_kinetic_slice(path, T, setup_only=True, mse_er_source="ida_lite", **ins).status == "setup_only"
 
 
 def test_mse_er_source_refusals(tmp_path, device):

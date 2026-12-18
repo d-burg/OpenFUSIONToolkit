@@ -268,6 +268,12 @@ def _constants_kfile(run, t, kfile_name, src, time_tol_s, what):
         return name, _read_namelist(p)
 
 
+class MseErKfileRefused(ValueError):
+    '''The E_r-corrected MSE of the run's switch-on k-file at the slice cannot be taken: the discharge file holds no
+    such k-file at the slice (or more than one), or the stored one fails the route's checks (the switch not on, no
+    uncorrected angle, no active chord, the correction not applied); nothing is used in its place.'''
+
+
 def _mse_kfile_mse_er(run, t, src, time_tol_s, er_corrected):
     '''The MSE table of the stored k-file at ``t`` of the run's switch-on store (``/efit/<run>/kfiles_mse_er``, EFIT's
     own MSE E_r correction on): the k-file's own MSE block (``TGAMMA`` -- EFIT's corrected angle --, ``SGAMMA``,
@@ -286,19 +292,19 @@ def _mse_kfile_mse_er(run, t, src, time_tol_s, er_corrected):
         off = sorted(k for k, n in (run.get("kfiles") or {}).items() if isinstance(n, dict)
                      and n.get("kind") == "node" and abs(float(n.get("time_s", np.nan)) - t) <= time_tol_s)
         held = sorted((k, float(n.get("time_s", np.nan))) for k, n in store.items())
-        raise ValueError(
+        raise MseErKfileRefused(
             f"mse_from_kfile=True: {'no' if not at_t else 'more than one'} k-file of EFIT run {src!r} with EFIT's MSE "
             f"E_r switch on (MSE_USECER = 1) at t = {t} s in the discharge file (switch-on k-files held: {held})"
             + (f"; the k-file(s) {off} at this time are of the other kind (the bit rules' store, not used for the "
                "corrected MSE)" if off else "")
-            + ": fetch it with fetch_kinetic(..., profile_tree=...), which generates it with the switch on, or store "
-            "one with add_kfile(..., item='kfiles_mse_er')")
+            + ": generate it with fetch_mse_er_kfiles(<discharge>, <discharge file>, <connection>, times=[...]) (the "
+            "switch-on k-files alone), or store one with add_kfile(..., item='kfiles_mse_er')")
     name = at_t[0]
     node = store[name]
     text = str(node["data"])
     usecer = sf.kfile_mse_usecer(text)
     if usecer != 1:
-        raise ValueError(f"k-file {name} of the switch-on store sets MSE_USECER = {usecer}: not EFIT's E_r-corrected "
+        raise MseErKfileRefused(f"k-file {name} of the switch-on store sets MSE_USECER = {usecer}: not EFIT's E_r-corrected "
                          "MSE; refused")
     import tempfile
     with tempfile.TemporaryDirectory() as tmp:
@@ -307,14 +313,14 @@ def _mse_kfile_mse_er(run, t, src, time_tol_s, er_corrected):
             fh.write(text)
         nl = _read_namelist(p)
     if "TGAMMAUNCOR" not in nl:
-        raise ValueError(f"k-file {name}: no TGAMMAUNCOR, so whether EFIT applied its E_r correction cannot be "
+        raise MseErKfileRefused(f"k-file {name}: no TGAMMAUNCOR, so whether EFIT applied its E_r correction cannot be "
                          "checked; refused")
     tab = _mse_table(nl, True, None, False, "efit_sgamma")
     n_act, n_diff = tab.meta["n_active"], tab.meta["n_tgamma_differs_from_uncorrected"]
     if n_act == 0:
-        raise ValueError(f"k-file {name}: no active MSE chord; refused")
+        raise MseErKfileRefused(f"k-file {name}: no active MSE chord; refused")
     if n_diff != n_act:
-        raise ValueError(f"k-file {name}: EFIT's E_r correction was not applied (TGAMMA equals TGAMMAUNCOR on "
+        raise MseErKfileRefused(f"k-file {name}: EFIT's E_r correction was not applied (TGAMMA equals TGAMMAUNCOR on "
                          f"{n_act - n_diff} of {n_act} active chords; EFIT does this when it finds no CER data for "
                          "the time, and then also sets the chords' SGAMMA to 100); refused")
     certree = re.findall(r"(?i)(?:^|[\s,])mse_certree\s*=\s*([^\s,/]*)", text)

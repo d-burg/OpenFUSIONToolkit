@@ -2290,6 +2290,18 @@ def _mse_er_source_arg(mse_er_source, profile_source):
     return v
 
 
+def _kfile_er_refusal(exc, profile_source):
+    """The message of a slice refused on the k-file E_r route (``mse_er_source="efit_kfile"``): the reader's reason,
+    the fetch that generates the switch-on k-files and the explicit alternative; nothing is used in its place."""
+    alt = ("or fit with mse_er_source='ida_lite' (the IDA-lite file's E_r, an explicit option)"
+           if profile_source == "ida_lite" else
+           "or use the IDA-lite profiles with mse_er_source='ida_lite' (the IDA-lite file's E_r, an explicit option; "
+           "not taken with the profile fits)")
+    return (f"mse_er_source='efit_kfile' takes EFIT's own E_r-corrected MSE from the switch-on k-file at the slice, "
+            f"and it cannot be taken: {exc} -- generate the switch-on k-files with fetch_mse_er_kfiles(<discharge>, "
+            f"<discharge file>, <connection>, times=[...]), {alt}; nothing is used in its place")
+
+
 def _model_options_arg(model_options, floor_edge):
     """The front end's ``model_options`` checked: a dict of :data:`MODEL_OPTION_NAMES` (None: empty).  Refuses
     (``KineticOverrideRefused``) another type, an unknown name, and a ``floor_edge`` that contradicts a non-default
@@ -2343,7 +2355,7 @@ def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_se
     from OpenFUSIONToolkit.TokaMaker.sources import (FluxSurfaceField, IonSpecies, SimpleBeamModel, fast_ion_density,
                                                      to_source_profiles)
     from . import profiles as pr
-    from .fit_inputs import kinetic_inputs
+    from .fit_inputs import MseErKfileRefused, kinetic_inputs
     if float(K["z_imp"]) != BEAM_MODEL_IONS[1][2]:
         raise KineticOverrideRefused(f"z_imp: this front end models carbon (Z = 6; the beam model's impurity "
                                      f"{BEAM_MODEL_IONS[1]}); another impurity is not supported here")
@@ -2428,7 +2440,10 @@ def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_se
         npts = int(npts)
         eq_opts.update(geometry=dict(npsi=npts, nrho=npts), start_points=npts)
         rec["npsi"] = _profile_points_record(npts)
-    ki = kinetic_inputs(data, t, measurements=meas, mse_er=mse_er, equilibrium=eq_opts)
+    try:
+        ki = kinetic_inputs(data, t, measurements=meas, mse_er=mse_er, equilibrium=eq_opts)
+    except MseErKfileRefused as e:
+        raise KineticInputMissing(_kfile_er_refusal(e, profile_source)) from None
     if efit_er:
         mt = ki["slice_tables"].tables["mse"].meta
         er_from = (f"EFIT's own MSE E_r correction: {mt['input']} (MSE_USECER = {mt['MSE_USECER']}, MSE_CERTREE = "

@@ -110,7 +110,7 @@ from .kinetic_fit import (EFIT_EXECUTABLE_DEFAULT, EFIT_GRID_DEFAULT, EFIT_SETUP
                           MSE_USECER_DEFAULT, PROFILE_SOURCES, KFILE_KINDS, KfileGenerationError, KineticCase, KineticFitRefused, KineticInputMissing,
                           KineticOverrideRefused, KineticSeriesFit, KineticSliceFit, SolverOutputBuffered, ExportSolveWarning, PfileWriteWarning, FIT_MESH_GFILE,
                           EXPORT_STATE_FILE,
-                          TreeNotFound, compose_kfile_generation, compose_tree_check, device_for_discharge, edit_snap_namelist, fetch_kinetic,
+                          TreeNotFound, compose_kfile_generation, compose_tree_check, device_for_discharge, edit_snap_namelist, fetch_kinetic, fetch_mse_er_kfiles,
                           fit_kinetic_series, fit_kinetic_slice, kfile_name, kinetic_case, resolve_settings,
                           BEAM_DESCRIPTION_FILE, BEAM_DESCRIPTION_SOURCE, BEAM_TIMEOUT_S_DEFAULT, BEAM_TRIM_MARGIN_S,
                           BEAM_TRIM_TMAX_DEFAULT_S, BEAM_TRIM_TMIN_S, OMFIT_BEAM_SCRIPT, OMFIT_SETUP_DEFAULT,
@@ -161,7 +161,7 @@ __all__ = [
     # stated defaults
     "KINETIC_DEFAULTS", "KINETIC_DEFAULTS_VERSION",
     # one-call route
-    "fetch_kinetic", "fit_kinetic_slice", "fit_kinetic_series", "kinetic_case", "KineticCase", "KineticSliceFit",
+    "fetch_kinetic", "fetch_mse_er_kfiles", "fit_kinetic_slice", "fit_kinetic_series", "kinetic_case", "KineticCase", "KineticSliceFit",
     "KineticSeriesFit", "KineticFitRefused",
     "KineticInputMissing", "KineticOverrideRefused", "SolverOutputBuffered",
      "ExportSolveWarning", "PfileWriteWarning", "FIT_MESH_GFILE", "EXPORT_STATE_FILE",

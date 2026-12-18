@@ -1364,6 +1364,107 @@ def test_profile_fits_without_ida_lite(tmp_path, device):
     assert "correction was not applied (TGAMMA equals TGAMMAUNCOR on 2 of 2 active" in fit.record["refusal"]["message"]
 
 
+N2500, N2510 = d3d.kfile_name(5, 2500), d3d.kfile_name(5, 2510)
+
+
+# ------------------------------------------------------------------------------------------------ switch-on k-files only
+def _kfile_store(path, item):
+    return {k: (v["sha256"], v["time_s"], v["expression"]) for k, v in
+            (d3d.read_shot_file(path)["efit"][TREE].get(item) or {}).items()}
+
+
+def test_switch_on_kfiles_alone_added_to_a_discharge_file(tmp_path, device):
+    '''fetch_mse_er_kfiles adds ONLY the switch-on k-files (mse_usecer = 1) at the given times to an existing discharge
+    file: one check that the EFIT tree opens, ONE generate command (the snap namelist edited with the switch on), one
+    copy per k-file and the removal of the generation's directory, each after the check of the user's connection and
+    with BatchMode; no pull, no profile tree, no beam description, and the bit rules' k-files untouched.  A time the
+    store holds is not generated again (unless refetch); the default fit's k-file route then sets up.'''
+    path = fetch(tmp_path, device, times=[2.5, T])[0]                           # the bit rules' k-files only
+    off = _kfile_store(path, "kfiles")
+    assert sorted(off) == [N2500, N2510] and _kfile_store(path, "kfiles_mse_er") == {}
+    fake = kinetic_host()
+    rep = d3d.fetch_mse_er_kfiles(5, path, sfile.conn(tmp_path), times=[2.5, T], efit_tree=TREE,
+                                  efit_support_dir="/s", execute=fake)
+    assert [k for k, _ in fake.calls] == ["check", "tree_check", "check", "generate", "check", "cat", "check", "cat",
+                                          "check", "rm"]
+    for k, argv in fake.calls:
+        assert argv[:3] == ["ssh", "-S", "/sock"]
+        assert (argv[3:5] == ["-O", "check"]) if k == "check" else ("BatchMode=yes" in argv and
+                                                                    "ControlMaster=no" in argv)
+    assert shlex.split(shlex.split(fake.calls[1][1][-1])[3])[-2:] == ["5", TREE]        # the EFIT tree alone
+    tok = shlex.split(shlex.split(fake.calls[3][1][-1])[3])
+    i = tok.index("-c")
+    assert tok[i + 2:i + 8] == ["dataserver", TREE, "5", "efit_snap.dat", "1", "1"]
+    assert rep["kfile_mse_er_route"] == "generated" and rep["tree_check"] == {"trees": [TREE], "status": "all opened"}
+    assert rep["kfile_mse_er_generation"]["options"]["mse_usecer"] == 1 and rep["times_ms"] == [2500, 2510]
+    assert rep["items"]["kfiles_mse_er"]["generated"] == [N2500, N2510]
+    assert len(rep["commands"]) == len(fake.calls) and "kfile_generation" not in rep
+    data = d3d.read_shot_file(path)
+    on = data["efit"][TREE]["kfiles_mse_er"]
+    assert sorted(on) == [N2500, N2510]
+    assert all(d3d.kfile_mse_usecer(v["data"]) == 1 for v in on.values())
+    assert data["meta"]["status"]["kfiles_mse_er"][TREE]["status"] == "fetched"
+    assert _kfile_store(path, "kfiles") == off and not data.get("profiles")
+    assert not os.path.exists(rep["kfile_mse_er_generation"]["remote_dir"]) and not os.path.exists(path + ".transfer")
+    # what the store holds is not generated again; a new time alone is
+    again = kinetic_host()
+    rep2 = d3d.fetch_mse_er_kfiles(5, path, sfile.conn(tmp_path), times=[2.5, T], efit_tree=TREE, execute=again)
+    assert rep2["kfile_mse_er_route"] == "in file" and again.calls == [] and rep2["commands"] == []
+    more = kinetic_host()
+    rep3 = d3d.fetch_mse_er_kfiles(5, path, sfile.conn(tmp_path), times=[2.5, 2.52], efit_tree=TREE, execute=more)
+    assert rep3["kfile_mse_er_generation"]["times_ms"] == [2520] and _kfile_store(path, "kfiles") == off
+    redo = kinetic_host()
+    rep4 = d3d.fetch_mse_er_kfiles(5, path, sfile.conn(tmp_path), times=[T], efit_tree=TREE, refetch=True,
+                                   mse_certree=2, execute=redo)
+    tok = shlex.split(shlex.split([a for k, a in redo.calls if k == "generate"][0][-1])[3])
+    i = tok.index("-c")
+    assert rep4["kfile_mse_er_generation"]["times_ms"] == [2510] and tok[i + 6:i + 8] == ["1", "2"]
+    # the k-file route of the fit takes them
+    fit = d3d.fit_kinetic_slice(path, T, setup_only=True, mse_er_source="efit_kfile", **inputs(tmp_path))
+    assert fit.status == "setup_only" and fit.record["mse_er_correction"]["kfile"]["kfile"] == N2510
+
+
+def test_switch_on_kfiles_alone_dry_run_and_refusals(tmp_path, device):
+    '''dry_run lists every command and runs and writes nothing; refused before any command: a discharge file that does
+    not exist or belongs to another discharge, no times, a time not on a whole ms, no Connection; a tree that does not
+    open stops after the tree check with nothing written; a generation that gives no k-file is recorded in the
+    switch-on store's status and leaves the bit rules' k-files as they were.'''
+    path = fetch(tmp_path, device)[0]
+    sha = d3d.kinetic_fit._sha256(path)
+    c = sfile.conn(tmp_path)
+    fake = kinetic_host()
+    rep = d3d.fetch_mse_er_kfiles(5, path, c, times=[2.5, T], efit_tree=TREE, dry_run=True, execute=fake)
+    assert fake.calls == [] and d3d.kinetic_fit._sha256(path) == sha
+    assert rep["kfile_mse_er_route"] == "would generate" and rep["tree_check"]["status"] == "would check"
+    assert rep["items"]["kfiles_mse_er"] == {"source": TREE, "status": "would generate",
+                                             "fetch": [N2500, N2510]}
+    assert len(rep["commands"]) == 2 + 2 + 2 * 2 + 2
+    assert all(cmd[:3] == ["ssh", "-S", "/sock"] for cmd in rep["commands"])
+    with pytest.raises(d3d.KineticInputMissing, match="not found: fetch it first with fetch_kinetic"):
+        d3d.fetch_mse_er_kfiles(5, str(tmp_path / "none.h5"), c, times=[T], efit_tree=TREE, execute=fake)
+    with pytest.raises(ValueError, match="holds discharge 5, not 6"):
+        d3d.fetch_mse_er_kfiles(6, path, c, times=[T], efit_tree=TREE, execute=fake)
+    with pytest.raises(d3d.KineticInputMissing, match="pass times="):
+        d3d.fetch_mse_er_kfiles(5, path, c, times=[], efit_tree=TREE, execute=fake)
+    with pytest.raises(ValueError, match="whole number of milliseconds"):
+        d3d.fetch_mse_er_kfiles(5, path, c, times=[2.5105], efit_tree=TREE, execute=fake)
+    with pytest.raises(ValueError, match="connection must be a Connection"):
+        d3d.fetch_mse_er_kfiles(5, path, "userhost", times=[T], efit_tree=TREE, execute=fake)
+    assert fake.calls == [] and d3d.kinetic_fit._sha256(path) == sha
+    bad = kinetic_host(bad_trees=(TREE,))
+    with pytest.raises(d3d.TreeNotFound, match=f"^tree {TREE} cannot be opened for discharge 5"):
+        d3d.fetch_mse_er_kfiles(5, path, c, times=[T], efit_tree=TREE, execute=bad)
+    assert [k for k, _ in bad.calls] == ["check", "tree_check"] and d3d.kinetic_fit._sha256(path) == sha
+    off = _kfile_store(path, "kfiles")
+    rej = kinetic_host(snap=SNAP.replace("  iout=4\n", "  ok_30rt = 1\n  iout=4\n"), rejected="ok_30rt")
+    with pytest.raises(d3d.KfileGenerationError, match=r"with EFIT's own MSE E_r correction on.*Invalid line"):
+        d3d.fetch_mse_er_kfiles(5, path, c, times=[T], efit_tree=TREE, execute=rej)
+    data = d3d.read_shot_file(path)
+    assert data["meta"]["status"]["kfiles_mse_er"][TREE]["status"] == "not available"
+    assert data["meta"]["status"]["kfiles"][TREE]["status"] == "fetched" and _kfile_store(path, "kfiles") == off
+    assert "kfiles_mse_er" not in data["efit"][TREE]
+
+
 # ------------------------------------------------------------------------------------------------ E_r source of the MSE
 def _groups_equal(a, b, names):
     for name in names:

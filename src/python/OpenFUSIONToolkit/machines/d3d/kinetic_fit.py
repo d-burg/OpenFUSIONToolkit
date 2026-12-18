@@ -174,13 +174,25 @@ SNAP_SWITCHES = ("mse_usecer", "mse_certree", "mse_use_cer330", "mse_use_cer210"
 #: not used.
 _EFIT_MODE5_STDIN = "5\\n0\\n0\\n%s\\n%s\\n%s\\n%s\\n"
 _ONE_TIME_STEP_MS = 20
+#: The key of the generation's record (the fetch's report and the request record in the discharge file) present only
+#: when the stored snap namelist had no terminator and '/' was appended (:func:`edit_snap_namelist`).
+SNAP_TERMINATOR_KEY = "snap_terminator_appended"
+_SNAP_TERMINATOR_MARK = "SNAP_TERMINATOR_APPENDED"
 
 # The snap edit, run on the login host (and by the tests here): the run's snap namelist with ``write_kfile`` on and
-# the MSE E_r switches set, inserted before the namelist's closing '/'.
+# the MSE E_r switches set, inserted before the namelist's closing '/'.  A stored namelist with no terminator at all
+# (no '/', no '&end' or '$end') first gets '/' appended on its own line; the snap step then prints
+# SNAP_TERMINATOR_APPENDED, which the generation's record keeps.
 _SNAP_EDIT = r'''
+def snap_unterminated(s):
+    return "&efitin" in s.lower() and "/" not in s and re.search(r"(?i)[&$]end\b", s) is None
+
+
 def edit_snap(s, usecer, certree):
     if "&efitin" not in s.lower():
         raise SystemExit("snap namelist: no &efitin group: %r" % s[:120])
+    if snap_unterminated(s):
+        s = s + ("" if s.endswith("\n") else "\n") + "/\n"
     s = re.sub(r"(?im)^\s*(mse_usecer|mse_certree|mse_use_cer330|mse_use_cer210|write_kfile)\s*=.*\n", "", s)
     add = (" write_kfile = .true.\n mse_usecer = %d\n mse_certree = %d\n mse_use_cer330 = 0\n"
            " mse_use_cer210 = 0\n" % (usecer, certree))
@@ -203,6 +215,8 @@ if isinstance(v, np.ndarray) and v.ndim > 0:
 s = v.decode() if isinstance(v, bytes) else str(v)
 with open(out, "w") as fh:
     fh.write(edit_snap(s, usecer, certree))
+if snap_unterminated(s):
+    print("SNAP_TERMINATOR_APPENDED")
 print("SNAP_DONE")
 '''
 
@@ -211,7 +225,10 @@ def edit_snap_namelist(text, mse_usecer=MSE_USECER_DEFAULT, mse_certree=MSE_CERT
     '''The snap namelist ``text`` of an EFIT run as the k-file generation writes it: every line that sets one of
     :data:`SNAP_SWITCHES` removed, then ``write_kfile = .true.``, ``mse_usecer``, ``mse_certree``,
     ``mse_use_cer330 = 0`` and ``mse_use_cer210 = 0`` inserted before the closing ``/`` (the same code runs on the
-    login host).  Refused (``SystemExit``) without an ``&efitin`` group or a closing ``/``.'''
+    login host).  A namelist with an ``&efitin`` group and no terminator at all (no ``/``, no ``&end`` or ``$end``
+    in any case) first gets ``/`` appended on its own line after its last line (nothing else changes; the
+    generation records it, :data:`SNAP_TERMINATOR_KEY`).  Refused (``SystemExit``) without an ``&efitin`` group, or
+    with an old-style terminator and no ``/``.'''
     ns = {"re": re}
     exec(_SNAP_EDIT, ns)
     return ns["edit_snap"](str(text), int(mse_usecer), int(mse_certree))
@@ -255,7 +272,8 @@ def compose_kfile_generation(discharge, times, *, efit_tree, host, server, scrat
     @param efit_support_dir EFIT's machine support directory on the login host (``link_efit``; None: the
     facility default)
     @result ``{"generate": FetchPlan, "copies": [FetchPlan], "cleanup": FetchPlan, "remote_dir", "kfiles": {t_ms:
-    remote path}, "snap": remote path}``
+    remote path}, "snap": remote path, "generate_output": local file that receives the standard output of
+    generate}``
     '''
     discharge = int(discharge)
     tree = sf._name(efit_tree, "efit_tree")
@@ -295,7 +313,8 @@ def compose_kfile_generation(discharge, times, *, efit_tree, host, server, scrat
         efit.append(f"test -s {q(kn)} || {{ echo {q('EFIT mode 5 wrote no k-file ' + kn + '; end of its log:')} >&2 "
                     f"; tail -n 20 {q(log)} >&2 ; exit 3 ; }}")
     script = " && ".join(parts) + " && ( " + " ; ".join(efit) + " )"
-    gen = [("generate", remote(_shell_join(["bash", "-l", "-c", script])), int(timeout_s) * len(t_ms) + 600, None)]
+    out = os.path.join(local_dir, f"d3d_kfile_{discharge}_{key}.generate.out")
+    gen = [("generate", remote(_shell_join(["bash", "-l", "-c", script])), int(timeout_s) * len(t_ms) + 600, out)]
     clean = [("remove_scratch", remote(_shell_join(["rm", "-rf", "--", rdir])), 120, None)]
     if check is not None:
         gen, clean = [check] + gen, [check] + clean
@@ -307,7 +326,7 @@ def compose_kfile_generation(discharge, times, *, efit_tree, host, server, scrat
     return {"generate": FetchPlan(discharge=discharge, spec=spec, steps=gen, result=None, remote_file=rdir, mode=mode),
             "copies": copies,
             "cleanup": FetchPlan(discharge=discharge, spec=[], steps=clean, result=None, remote_file=rdir, mode=mode),
-            "remote_dir": rdir, "kfiles": kf, "snap": posixpath.join(rdir, snap)}
+            "remote_dir": rdir, "kfiles": kf, "snap": posixpath.join(rdir, snap), "generate_output": out}
 
 
 # The tree check, run on the login host with the user's Python and MDSplus before the pull.  argv: server,
@@ -1001,7 +1020,11 @@ def _generate_kfiles(discharge, path, connection, kw, report, item, usecer, gen_
     stored = {}
     try:
         try:
-            run_fetch(plans["generate"], execute)
+            os.makedirs(local_dir, exist_ok=True)
+            try:
+                run_fetch(plans["generate"], execute)
+            finally:
+                _record_snap_terminator(path, discharge, req, gen, plans["generate_output"])
         except FetchError as e:
             if e.returncode in (None, 255) or e.step != "generate":
                 raise
@@ -1039,6 +1062,27 @@ def _generate_kfiles(discharge, path, connection, kw, report, item, usecer, gen_
     gen["stored"] = {str(ms): p for ms, p in stored.items()}
     report["items"][item] = {"source": tree, "status": "fetched", "generated": sorted(
         posixpath.basename(p) for p in stored.values()), "in_file": len(_held_kfiles(path, discharge, tree, item))}
+
+
+def _record_snap_terminator(path, discharge, req, gen, out):
+    '''Read (and remove) the standard output of a generate step; when its snap step appended the missing terminator
+    of the stored snap namelist, say so under :data:`SNAP_TERMINATOR_KEY` in the generation's report ``gen`` and in
+    its request record ``req``.'''
+    try:
+        with open(out, errors="replace") as fh:
+            text = fh.read()
+    except OSError:
+        return
+    finally:
+        if os.path.isfile(out):
+            os.remove(out)
+    if _SNAP_TERMINATOR_MARK not in text.split():
+        return
+    note = ("the stored snap namelist had no terminator (no '/', '&end' or '$end'); '/' was appended on its own line "
+            "after its last line before the edit")
+    gen[SNAP_TERMINATOR_KEY] = note
+    with sf.writing(path, discharge) as h5:
+        sf.update_request(h5, req, **{SNAP_TERMINATOR_KEY: note})
 
 
 def fetch_mse_er_kfiles(discharge, path, connection, *, times, efit_tree=None, efit_support_dir=None,

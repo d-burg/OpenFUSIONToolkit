@@ -161,6 +161,8 @@ EFIT_GRID_DEFAULT = 65
 #: E_r-corrected MSE of the profile-fit route without an IDA-lite file.
 MSE_USECER_DEFAULT = 0
 MSE_CERTREE_DEFAULT = 1
+#: The analysis trees of ``mse_certree`` by number.
+MSE_CERTREE_NAMES = {0: "CERQUICK", 1: "CERAUTO", 2: "CERFIT", 3: "CERNEUR"}
 #: The k-file stores of :func:`fetch_kinetic`'s generation: ``(item, mse_usecer)``.
 KFILE_KINDS = (("kfiles", 0), ("kfiles_mse_er", 1))
 #: EFIT's machine support directory on the login host (``link_efit``) when the caller names none.
@@ -1204,6 +1206,21 @@ MSE_ER_SOURCES = ("ida_lite", "efit_kfile")
 MSE_ER_COMBINATIONS = {"ida_lite": ("ida_lite", "efit_kfile"), "profile_fits": ("efit_kfile",)}
 #: The E_r source when ``mse_er_source`` is not given: the profile source's own.
 MSE_ER_BY_PROFILE_SOURCE = {"ida_lite": "ida_lite", "profile_fits": "efit_kfile"}
+#: The MSE angles, chords and sigma each E_r source gives the fit (``record["mse_er_source"]``; stated, not chosen
+#: here: the sigma differs between the two routes).
+MSE_ER_SOURCE_RULES = {
+    "ida_lite": dict(
+        mse_angles="the EFIT run's stored TANGAM, corrected by this module with the IDA-lite file's E_r and d psi_N/dR "
+                   "at the outboard midplane (E_R and E_Z at each chord); a chord outside the E_r table is dropped "
+                   "(at most mse_er_max_dropped)",
+        mse_chords="the EFIT run's stored MSE arrays: FWTGAM > 0, a finite sigma, |TANGAM| > 1e-8",
+        mse_sigma="1 / FWTGAM of the EFIT run's stored MSE arrays"),
+    "efit_kfile": dict(
+        mse_angles="TGAMMA of the EFIT run's switch-on k-file at the slice: EFIT's own E_r-corrected angle (toroidal "
+                   "rotation term only), TGAMMAUNCOR the uncorrected one; no correction of this module",
+        mse_chords="the k-file's MSE block: FWTGAM > 0, SGAMMA finite and > 0, |TGAMMA| > 1e-8; no chord dropped for an "
+                   "E_r table",
+        mse_sigma="SGAMMA / FWTGAM of the switch-on k-file (EFIT's own MSE sigma)")}
 #: The profile fits' radial coordinate: normalized toroidal rho (OMAS d3d core-profiles mapping,
 #: ``grid.rho_tor_norm``); the profiles are placed on the fit's own surfaces by it.
 PROFILE_FIT_COORDINATE = "rho_tor_norm"
@@ -1961,10 +1978,8 @@ def _mse_sigma_rescore(data, t, tree, fit_record, efit_er):
     ``SGAMMA / FWTGAM`` (the bit rules' k-file at the slice).  A record only, made after the fit from its own rows: it
     steers nothing; what the file does not hold is "not stored", anything else it cannot do "not run".'''
     from .fit_inputs import mse_sigma_of, mse_sigma_rescore
-    if efit_er:
-        fit_rule, other = "SGAMMA / FWTGAM of the switch-on k-file (EFIT's own MSE sigma)", "efit_tree"
-    else:
-        fit_rule, other = "1 / FWTGAM of the EFIT run's stored MSE arrays", "kfile"
+    fit_rule = MSE_ER_SOURCE_RULES["efit_kfile" if efit_er else "ida_lite"]["mse_sigma"]
+    other = "efit_tree" if efit_er else "kfile"
     rows = ((fit_record or {}).get("constraints") or {}).get("mse_polarisation_angle")
     if not rows:
         return {"status": "not run", "reason": "the fit has no MSE rows (no MSE group in the fit)",
@@ -2290,6 +2305,23 @@ def _mse_er_source_arg(mse_er_source, profile_source):
     return v
 
 
+def _mse_er_source_record(er_source, er_from, ki, tree):
+    """``record["mse_er_source"]`` beyond the source and how it was chosen: where the E_r came from, on the k-file route
+    the k-file (name, sha256, time, store, ``mse_usecer``, ``mse_certree`` and its analysis tree), and the MSE angles,
+    chords and sigma of the route (:data:`MSE_ER_SOURCE_RULES`).  A record only."""
+    out = dict(er_from=er_from, **MSE_ER_SOURCE_RULES[er_source])
+    if er_source != "efit_kfile":
+        out["kfile"] = None
+        return out
+    k = ki["slice_tables"].meta["uncertainty_source"]["nodes"]["mse"]
+    ct = k.get("mse_certree")
+    out["kfile"] = dict(name=k["kfile"], sha256=k.get("sha256"), time_s=k.get("time_s"), store=k.get("store"),
+                        efit_tree=tree, mse_usecer=k.get("mse_usecer"), mse_certree=ct,
+                        cer_tree=(MSE_CERTREE_NAMES.get(ct, f"not a known value ({ct!r})") if ct is not None else
+                                  "not set in the k-file (EFIT's own default)"))
+    return out
+
+
 def _kfile_er_refusal(exc, profile_source):
     """The message of a slice refused on the k-file E_r route (``mse_er_source="efit_kfile"``): the reader's reason,
     the fetch that generates the switch-on k-files and the explicit alternative; nothing is used in its place."""
@@ -2464,6 +2496,7 @@ def _run(dfile, t, mesh, ida_lite, ods, K, rec, stage, gpath, setup_only, fit_se
     ftab = ki["slice_tables"].tables.get("flux_loop")
     if ftab is not None and ftab.meta.get("flux_reference_label"):
         rec["measurements"]["flux_reference_label"] = ftab.meta["flux_reference_label"]
+    rec["mse_er_source"].update(_mse_er_source_record(er_source, er_from, ki, tree))
     rec["mse_er_correction"] = (ki["mse_er_correction"] if not efit_er else
                                 {"route": "EFIT's own (k-file with MSE_USECER = 1)", "source": er_from,
                                  "kfile": ki["slice_tables"].meta["uncertainty_source"]["nodes"]["mse"]})

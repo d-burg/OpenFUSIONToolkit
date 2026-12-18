@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 
 import test_TokaMaker_machines_d3d_kinetic_fit as kf
-from test_TokaMaker_machines_d3d_kinetic_fit import device, fake_export, no_process  # noqa: F401 (fixtures)
+from test_TokaMaker_machines_d3d_kinetic_fit import _er2, device, fake_export, no_process  # noqa: F401 (fixtures)
 from OpenFUSIONToolkit.machines import d3d
 from OpenFUSIONToolkit.TokaMaker.kinetic import series as S
 from OpenFUSIONToolkit.TokaMaker.kinetic.fit import FitSettings
@@ -86,7 +86,7 @@ def test_series_takes_the_mse_er_source(tmp_path, device):
                                 **ins)
     assert fs.status == "setup_only"
     for t, e in zip(TIMES, fs.slices):
-        assert e["setup"].record["mse_er_source"] == {"value": "efit_kfile", "chosen_by": "the caller"}
+        assert _er2(e["setup"].record) == {"value": "efit_kfile", "chosen_by": "the caller"}
         ref = d3d.fit_kinetic_slice(path, t, setup_only=True, mse_er_source="efit_kfile", **ins)
         _same_inputs(e["setup"].inputs["slice_data"], ref.inputs["slice_data"])
         assert e["setup"].inputs["slice_data"].measurements.groups["mse"].meta["er_corrected"]

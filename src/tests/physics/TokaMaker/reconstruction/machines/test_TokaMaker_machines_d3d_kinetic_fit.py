@@ -1466,6 +1466,11 @@ def test_switch_on_kfiles_alone_dry_run_and_refusals(tmp_path, device):
 
 
 # ------------------------------------------------------------------------------------------------ E_r source of the MSE
+def _er2(rec):
+    """The E_r source and how it was chosen, of a record's mse_er_source block"""
+    return {k: rec["mse_er_source"][k] for k in ("value", "chosen_by")}
+
+
 def _groups_equal(a, b, names):
     for name in names:
         ga, gb = a.measurements.groups[name], b.measurements.groups[name]
@@ -1485,9 +1490,9 @@ def test_mse_er_source_apart_from_the_profile_source(tmp_path, device, monkeypat
     fits_ins = dict(ins, ida_lite=None)
     d = d3d.fit_kinetic_slice(path, T, setup_only=True, **ins)
     e = d3d.fit_kinetic_slice(path, T, setup_only=True, mse_er_source="ida_lite", **ins)
-    assert d.record["mse_er_source"] == {"value": "ida_lite",
+    assert _er2(d.record) == {"value": "ida_lite",
                                          "chosen_by": "the profile source's own (mse_er_source not given)"}
-    assert e.record["mse_er_source"] == {"value": "ida_lite", "chosen_by": "the caller"}
+    assert _er2(e.record) == {"value": "ida_lite", "chosen_by": "the caller"}
     sd, se = d.inputs["slice_data"], e.inputs["slice_data"]
     _groups_equal(sd, se, sd.measurements.groups)
     assert all(_same_bits(x, y) for x, y in zip(sd.initial_profiles, se.initial_profiles))
@@ -1503,7 +1508,7 @@ def test_mse_er_source_apart_from_the_profile_source(tmp_path, device, monkeypat
             raise AssertionError("the IDA-lite E_r was read on the k-file route")
         mp.setattr(P, "ida_lite_mse_er", unread)
         k = d3d.fit_kinetic_slice(path, T, setup_only=True, mse_er_source="efit_kfile", **ins)
-    assert k.status == "setup_only" and k.record["mse_er_source"] == {"value": "efit_kfile", "chosen_by": "the caller"}
+    assert k.status == "setup_only" and _er2(k.record) == {"value": "efit_kfile", "chosen_by": "the caller"}
     sk = k.inputs["slice_data"]
     _groups_equal(sk, f.inputs["slice_data"], ["mse"])
     _groups_equal(sk, sd, [n for n in sd.measurements.groups if n != "mse"])
@@ -1568,6 +1573,43 @@ def test_kfile_er_route_refused_without_its_kfile(tmp_path, device, fake_fit, mo
         d3d.fit_kinetic_slice(bare, T, profile_source="profile_fits", **dict(ins, ida_lite=None))
     # the IDA-lite E_r, named explicitly, still sets up on the file without a switch-on k-file
     assert d3d.fit_kinetic_slice(path, T, setup_only=True, mse_er_source="ida_lite", **ins).status == "setup_only"
+
+
+def test_mse_er_source_record(tmp_path, device, fake_fit):
+    '''record["mse_er_source"] states the E_r source, where the E_r came from, the route's MSE angles, chords and
+    sigma (the sigma differs between the routes: 1 / FWTGAM of the stored arrays, or the k-file's SGAMMA / FWTGAM,
+    the fit's own sigma of the record-only rescore) and, on the k-file route, the k-file: name, sha256, time, store,
+    run, mse_usecer, mse_certree and its analysis tree (or that the k-file does not set it).'''
+    path = fetch(tmp_path, device, profile_tree="PROF")[0]
+    ins = inputs(tmp_path)
+    R = d3d.kinetic_fit.MSE_ER_SOURCE_RULES
+    a = d3d.fit_kinetic_slice(path, T, out_dir=str(tmp_path / "a"), **ins).record
+    r = a["mse_er_source"]
+    assert r["value"] == "ida_lite" and r["kfile"] is None and r["er_from"] == a["kinetics"]["sources_of"]["mse_er"]
+    assert r["er_from"].startswith("IDA-lite file")
+    assert {k: r[k] for k in ("mse_angles", "mse_chords", "mse_sigma")} == R["ida_lite"]
+    assert a["mse_sigma_rescore"]["fit_sigma"] == R["ida_lite"]["mse_sigma"] == "1 / FWTGAM of the EFIT run's stored MSE arrays"
+    b = d3d.fit_kinetic_slice(path, T, out_dir=str(tmp_path / "b"), mse_er_source="efit_kfile", **ins).record
+    r = b["mse_er_source"]
+    node = d3d.read_shot_file(path)["efit"][TREE]["kfiles_mse_er"][N2510]
+    assert r["kfile"] == dict(name=N2510, sha256=node["sha256"], time_s=pytest.approx(T), store="kfiles_mse_er",
+                              efit_tree=TREE, mse_usecer=1, mse_certree=1, cer_tree="CERAUTO")
+    assert {k: r[k] for k in ("mse_angles", "mse_chords", "mse_sigma")} == R["efit_kfile"]
+    assert b["mse_sigma_rescore"]["fit_sigma"] == R["efit_kfile"]["mse_sigma"]
+    assert r["er_from"] == b["kinetics"]["sources_of"]["mse_er"] and r["chosen_by"] == "the caller"
+    assert json.load(open(tmp_path / "b" / "record.json"))["mse_er_source"]["kfile"]["cer_tree"] == "CERAUTO"
+    assert d3d.kinetic_fit.MSE_CERTREE_NAMES == {0: "CERQUICK", 1: "CERAUTO", 2: "CERFIT", 3: "CERNEUR"}
+    # a k-file that does not set mse_certree, and one that names another tree
+    for text, want in (("  MSE_USECER = 1\n", (None, "not set in the k-file (EFIT's own default)")),
+                       ("  MSE_USECER = 1  MSE_CERTREE = 2\n", (2, "CERFIT"))):
+        k = tmp_path / f"k{len(text)}" / N2510
+        k.parent.mkdir()
+        base_text = kfile_text(base._in1(ITIME=[2510.0], ISHOT=[5.0]),
+                               base._ins(TGAMMA=TGAMMA_ER, TGAMMAUNCOR=TGAMMA_RAW))
+        k.write_text(base_text[:-2] + text + "/\n")
+        d3d.add_kfile(path, 5, str(k), source=TREE, item="kfiles_mse_er")
+        c = d3d.fit_kinetic_slice(path, T, setup_only=True, mse_er_source="efit_kfile", **ins).record
+        assert (c["mse_er_source"]["kfile"]["mse_certree"], c["mse_er_source"]["kfile"]["cer_tree"]) == want
 
 
 def test_mse_er_source_refusals(tmp_path, device):

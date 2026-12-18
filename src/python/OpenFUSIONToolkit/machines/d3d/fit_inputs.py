@@ -324,12 +324,18 @@ def _mse_kfile_mse_er(run, t, src, time_tol_s, er_corrected):
                          f"{n_act - n_diff} of {n_act} active chords; EFIT does this when it finds no CER data for "
                          "the time, and then also sets the chords' SGAMMA to 100); refused")
     certree = re.findall(r"(?i)(?:^|[\s,])mse_certree\s*=\s*([^\s,/]*)", text)
+    try:
+        certree_int = int(certree[0]) if certree else None
+    except ValueError:
+        certree_int = None
     tab.meta.update(input=f"k-file {name} ({node.get('expression')}, sha256 {node.get('sha256')})",
                     er_correction="EFIT's own (k-file with MSE_USECER = 1; TGAMMA is the corrected angle, TGAMMAUNCOR "
                                   "the uncorrected)",
                     MSE_USECER=usecer, MSE_CERTREE=certree[0] if certree else None)
     return tab, {"route": "k-file with EFIT's MSE E_r switch on", "kfile": name, "sha256": node.get("sha256"),
-                 "text": f"k-file {name}: SGAMMA (sigma), FWTGAM (weights), TGAMMA (EFIT's corrected angle)"}
+                 "text": f"k-file {name}: SGAMMA (sigma), FWTGAM (weights), TGAMMA (EFIT's corrected angle)",
+                 "store": "kfiles_mse_er", "time_s": float(node.get("time_s", np.nan)), "mse_usecer": usecer,
+                 "mse_certree": certree_int if certree_int is not None else (certree[0] if certree else None)}
 
 
 #: The MSE sigmas a fitted state can be rescored with, a record only (:func:`mse_sigma_of`,

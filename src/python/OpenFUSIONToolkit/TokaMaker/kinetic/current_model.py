@@ -824,10 +824,10 @@ def scale_state(state, factor, ip_A=None):
 
 #: The current-model settings of a single-slice fit that a supplied state (the time-dependent path of a time series)
 #: does not carry yet, with the value it takes (the default): any other value is refused
-#: (:func:`supplied_state_refusal`).
-SUPPLIED_STATE_MODEL_DEFAULTS = (("floor_state", "model"), ("floor_fraction", 1.0),
-                                 ("floor_fraction_mixing", "complete"), ("floor_mixing", "none"),
-                                 ("floor_edge", "sharp"), ("floor_during_ramp", "apply"), ("core_radius", "fixed"))
+#: (:func:`supplied_state_refusal`).  The q floor's options (floor_state, floor_fraction, floor_fraction_mixing,
+#: floor_mixing, floor_edge) are carried: the time series applies them on every diffusion step and in its steady
+#: states.  floor_during_ramp is inert with a supplied state (the ramp-up term is refused there), so it is taken.
+SUPPLIED_STATE_MODEL_DEFAULTS = (("core_radius", "fixed"),)
 #: The parameters of a single-slice fit that a supplied state does not carry yet (refused when present, 0 included).
 #: The core conductivity correction ``a_eta`` is carried: a supplied state is advanced and assembled with the
 #: conductivity of the parameters' ``a_eta`` (:func:`conductivity_correction`; the time series' intervals use it too).

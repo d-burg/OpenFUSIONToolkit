@@ -1,11 +1,13 @@
 """Unit tests: what series mode refuses because it does not carry it yet.
 
-The single-slice options of the core model -- the core term ``a_core``, the corrected-state floor and its options (``floor_state``, ``floor_fraction``, ``floor_fraction_mixing``,
-``floor_mixing``, ``floor_edge``, ``floor_during_ramp``, ``core_radius``) and the staged start of the core term
-(``core_start``) -- are not carried by a series' carried state, its intervals or its filter fits.  A series refuses
-each of them loudly, before any solve, and every lower-level path that combines one of them with a supplied state (the
-time-dependent path) refuses the combination instead of applying it in part.  The core conductivity correction
-``a_eta`` is carried (``test_TokaMaker_kinetic_series_core_conductivity.py``): it is accepted here where it was refused.
+The single-slice options of the core model that a series does not carry -- the core term ``a_core`` with its
+``core_radius``, and the staged start of the core term (``core_start``) -- are refused loudly, before any solve, and
+every lower-level path that combines one of them with a supplied state (the time-dependent path) refuses the
+combination instead of applying it in part.  The core conductivity correction ``a_eta``
+(``test_TokaMaker_kinetic_series_core_conductivity.py``) and the q floor's options (``floor_state``,
+``floor_fraction``, ``floor_fraction_mixing``, ``floor_mixing``, ``floor_edge``; ``floor_during_ramp`` inert;
+``test_TokaMaker_kinetic_series_corrected_floor.py``) are carried: they are accepted here where they were refused, and
+the floor's options are refused only in a series without the q floor.
 No test here runs a solve.
 """
 import dataclasses
@@ -24,16 +26,19 @@ from OpenFUSIONToolkit.TokaMaker.kinetic.diffusion import CurrentState
 NOT_CARRIED = "series mode does not carry"
 
 #: One valid non-default value of every current-model setting a series does not carry (each a valid settings object).
-MODEL_OPTIONS = [dict(floor_state="corrected"),
+MODEL_OPTIONS = [dict(core_radius="floor")]
+MODEL_IDS = ["core_radius"]
+#: One valid non-default value of every q floor option a series carries (each a valid settings object).
+FLOOR_OPTIONS = [dict(floor_state="corrected"),
                  dict(floor_fraction=0.8),
                  dict(floor_fraction=0.8, floor_fraction_mixing="tapered"),
                  dict(floor_mixing="complete"),
                  dict(floor_mixing="tapered"),
                  dict(floor_edge="smooth"),
                  dict(floor_state="corrected", floor_during_ramp="off"),
-                 dict(core_radius="floor")]
-MODEL_IDS = ["floor_state", "floor_fraction", "floor_fraction_mixing", "floor_mixing_complete", "floor_mixing_tapered",
-             "floor_edge", "floor_during_ramp", "core_radius"]
+                 dict(floor_state="corrected", floor_fraction=0.8, floor_fraction_mixing="tapered")]
+FLOOR_IDS = ["floor_state", "floor_fraction", "floor_fraction_mixing", "floor_mixing_complete", "floor_mixing_tapered",
+             "floor_edge", "floor_during_ramp", "corrected_tapered"]
 
 
 def _fit_with(name, **kw):
@@ -106,9 +111,8 @@ def test_series_refuses_fit_settings_changed_after_the_settings_were_built(monke
 @pytest.mark.parametrize("sawtooth", ["q_floor", "off"])
 @pytest.mark.parametrize("opts", MODEL_OPTIONS, ids=MODEL_IDS)
 def test_series_refuses_the_single_slice_model_options_before_any_solve(monkeypatch, opts, sawtooth):
-    """Any of the corrected-state floor's options (and core_radius 'floor') refuses the series before any solve, with
-    the series' own message: under sawtooth 'off' too, where the first slice's core setting would otherwise fail on
-    the model settings' own consistency check with an unrelated message."""
+    """core_radius 'floor' (an option of the core term) refuses the series before any solve, with the series' own
+    message, under sawtooth 'off' too."""
     fm, slices = _series_inputs(monkeypatch)
     cfg = SD._cfg(**opts)
     with pytest.raises(NotImplementedError, match=f"are refused in a series: {NOT_CARRIED}"):
@@ -116,6 +120,20 @@ def test_series_refuses_the_single_slice_model_options_before_any_solve(monkeypa
     assert fm.n_solves == 0
     with pytest.raises(NotImplementedError, match=next(iter(opts))):
         SE.check_series_model_settings(cfg)
+
+
+@pytest.mark.parametrize("opts", FLOOR_OPTIONS, ids=FLOOR_IDS)
+def test_series_takes_the_floor_options_and_refuses_them_without_the_q_floor(monkeypatch, opts):
+    """The q floor's options pass the series' check under the q floor (the series carries them); under sawtooth 'off'
+    (no q floor) they are refused before any solve with the series' own message, not the model settings' own
+    consistency check on the first slice's core setting."""
+    cfg = SD._cfg(**opts)
+    SE.check_series_model_settings(cfg)
+    SE.check_series_model_settings(cfg, SE.SeriesSettings())
+    fm, slices = _series_inputs(monkeypatch)
+    with pytest.raises(ValueError, match=f"{next(iter(opts))}=.*options of the q floor.*sawtooth='off'"):
+        SE.run_series(fm, slices, cfg, settings=SE.SeriesSettings(sawtooth="off"))
+    assert fm.n_solves == 0
 
 
 def test_series_default_model_settings_pass_the_check():
@@ -140,6 +158,8 @@ def test_fit_with_a_supplied_state_refuses_what_a_series_does_not_carry():
     for opts in MODEL_OPTIONS:
         with pytest.raises(ValueError, match=f"current-model settings {next(iter(opts))}=.*{NOT_CARRIED}"):
             chk(FIT.FitSettings(), {}, SD._cfg(**opts))
+    for opts in FLOOR_OPTIONS:                                    # the q floor's options are carried
+        chk(_fit_with("a_eta"), {"a_eta": 0.2}, SD._cfg(**opts))
 
 
 def test_reconstruct_with_a_supplied_state_refuses_a_staged_core_start_before_any_solve():
@@ -206,23 +226,34 @@ def test_assemble_with_a_supplied_state_takes_the_core_conductivity_correction()
 
 
 @pytest.mark.parametrize("opts", MODEL_OPTIONS, ids=MODEL_IDS)
-def test_assemble_with_a_supplied_state_refuses_the_corrected_state_floor_options(opts):
+def test_assemble_with_a_supplied_state_refuses_the_core_term_options(opts):
     lag, kin, src, carried = _assemble_inputs()
     msg = f"supplied state \\(time series\\) refuses {next(iter(opts))}=.*{NOT_CARRIED}"
     with pytest.raises(ValueError, match=msg):
         CM.assemble(lag, kin, src, {}, SD._cfg(**opts), SD.IP0, state=carried)
 
 
+@pytest.mark.parametrize("opts", FLOOR_OPTIONS, ids=FLOOR_IDS)
+def test_assemble_with_a_supplied_state_takes_the_floor_options(opts):
+    """A supplied state is assembled under any of the q floor's options (the state carries the floor: the series
+    applied it); the jphi of the assembly is that of the default settings, bit for bit (the options act on the state,
+    which is given)."""
+    lag, kin, src, carried = _assemble_inputs()
+    base = CM.assemble(lag, kin, src, {}, SD._cfg(), SD.IP0, state=carried)
+    got = CM.assemble(lag, kin, src, {}, SD._cfg(**opts), SD.IP0, state=carried)
+    np.testing.assert_array_equal(base["jphi"], got["jphi"])
+
+
 @pytest.mark.parametrize("kw", [dict(mixing="complete"), dict(mixing="tapered"), dict(edge="smooth"),
                                 dict(fraction=0.8), dict(fraction=0.8, fraction_mixing="tapered")],
                          ids=["mixing_complete", "mixing_tapered", "edge", "fraction", "fraction_mixing"])
-def test_floor_region_per_step_refuses_the_fixed_region_options(kw):
-    """ResistiveFloor: mixing, edge, fraction and fraction_mixing are defined for a fixed region; with the region
-    decided per step (rho_inv=None, the series' floor) each is refused, and the fixed region keeps them."""
-    with pytest.raises(ValueError, match="decided per step \\(rho_inv=None\\)"):
-        SAW.ResistiveFloor(None, 1.0, rho_inv=None, **kw)
+def test_floor_region_per_step_takes_the_floor_options(kw):
+    """ResistiveFloor: mixing, edge, fraction and fraction_mixing apply to a fixed region and to the region decided per
+    step (rho_inv=None, the series' floor) alike; the per-step region passes them to its region search."""
+    per_step = SAW.ResistiveFloor(None, 1.0, rho_inv=None, **kw)
+    assert per_step.rho_inv is None and per_step._steady_kw() == kw
     faces = np.linspace(0.0, 1.0, 11)
     rf = SAW.ResistiveFloor(None, 1.0, 0.3, faces, **kw)
     assert rf.rho_inv == 0.3
     plain = SAW.ResistiveFloor(None, 1.0)
-    assert plain.rho_inv is None and plain.mixing == "none" and plain.fraction == 1.0
+    assert plain.rho_inv is None and plain.mixing == "none" and plain.fraction == 1.0 and plain._steady_kw() == {}

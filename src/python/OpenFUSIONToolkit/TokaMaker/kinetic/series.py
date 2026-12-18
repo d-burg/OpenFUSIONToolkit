@@ -37,7 +37,13 @@ with, on each interval ``[t_{k-1}, t_k]``,
   relaxes toward the single-slice floored state of the same sources; the current stays continuous and Ip is the
   interval's Ip condition.  q is NOT held at the floor: in a transient it can sit below or above it; a series that
   stands still in time ends on the single-slice state.  The region does not depend on the evolving state (which is
-  read only for the refusal and the record), so it does not switch on and off from step to step.  A state whose q at
+  read only for the refusal and the record); it is recomputed every step from that step's sources, so it switches on
+  or off between steps only where the steady state of the sources changes branch (every step's region and the
+  switches are recorded: ``floor_acted_steps``, ``rho_floor_steps``, ``n_floor_switches``).  The floor's options of
+  :class:`.current_model.CurrentModelSettings` (``floor_mixing``, ``floor_edge``, ``floor_fraction``,
+  ``floor_fraction_mixing``) apply on every step and in every steady state, as in a single-slice fit; with
+  ``floor_state = "corrected"`` the floor acts on the corrected state (:data:`CORRECTED_FLOOR_SERIES_RULE`, below).
+  A state whose q at
   the domain edge is below the floor is refused.  No sawtooth detection, crash time or amplitude is used.  The region
   is decided once per step, at the step's start time.  The first slice starts from the same treatment as a
   single-slice fit (``core_relaxation="q_floor"``, its steady-state form).
@@ -49,7 +55,14 @@ with, on each interval ``[t_{k-1}, t_k]``,
   standing sources minus the plain advance of the model part with the model sources).  A single-slice closure state
   is then a fixed point of the interval operator of a series of identical slices: its floored model state is the
   floored operator's fixed point, its standing part (the plain steady response of the standing source)
-  is the plain operator's.  Every slice records its core treatment (``core``: ``core_relaxation``,
+  is the plain operator's.  With ``floor_state = "corrected"`` there is no split: on every step the region is decided
+  on the steady state of the step's FULL sources (model, standing corrections, the conductivity of the carried
+  correction term ``a_eta``) and applied to the whole carried state; the first slice's state carries no standing part
+  and a filter trial's single-slice state is the floored state of every source (:func:`.current_model.assemble`
+  without a supplied state).  A single-slice state on the corrected floor is then the fixed point of the interval
+  operator of identical slices.  ``floor_during_ramp`` is inert in a series (:data:`FLOOR_DURING_RAMP_SERIES_NOTE`);
+  the q floor's options are refused under ``sawtooth="off"``.
+  Every slice records its core treatment (``core``: ``core_relaxation``,
   ``q_floor``, whether the floor acted during the interval, the flattening radius at its end, every crossing of the
   floor by the model end state's q, inner and outer, and the minimum of the scored q; the floor's effect over the
   interval against the same interval advanced without it), ``core_vs_floor``
@@ -278,11 +291,28 @@ CRASH_TIMES_REFUSAL = ("measured sawtooth crash times (sawtooth='crash_times', c
                        "in this module yet: the crash operator, the crash schedule and the measured-crash start of the "
                        "first slice are the next stage of the time-series port (sawtooth crash machinery); use "
                        "sawtooth='q_floor' (default) or 'off'")
-#: Why the single-slice options of the core model (core term a_core, the floor options of the corrected state, the
-#: staged start) are refused in a series in this build: the carried state, the intervals and the filter fits do not
-#: carry them, so a series would use them at the first slice only.  The core conductivity correction a_eta is carried
-#: (:data:`CORE_CONDUCTIVITY_SERIES_RULE`).
+#: Why the single-slice options of the core model that a series does not carry (the core term a_core and its
+#: core_radius, the staged start of a filter fit) are refused in a series in this build: the carried state, the
+#: intervals and the filter fits do not carry them, so a series would use them at the first slice only.  The core
+#: conductivity correction a_eta (:data:`CORE_CONDUCTIVITY_SERIES_RULE`) and the q floor's options
+#: (:data:`CORRECTED_FLOOR_SERIES_RULE`) are carried.
 SERIES_NOT_CARRIED = "series mode does not carry it yet"
+#: The q floor's options of :class:`.current_model.CurrentModelSettings` with their defaults (the default floor).
+FLOOR_OPTION_DEFAULTS = (("floor_state", "model"), ("floor_fraction", 1.0), ("floor_fraction_mixing", "complete"),
+                         ("floor_mixing", "none"), ("floor_edge", "sharp"))
+#: The same options as arguments of :class:`.sawtooth.ResistiveFloor` with their defaults.
+FLOOR_KW_DEFAULTS = (("mixing", "none"), ("edge", "sharp"), ("fraction", 1.0), ("fraction_mixing", "complete"))
+#: The q floor on the corrected state in a series (``floor_state = "corrected"``; module docstring; recorded with every
+#: interval it applies to).
+CORRECTED_FLOOR_SERIES_RULE = (
+    "floor_state 'corrected': on every diffusion step the floor's region is decided on the steady state of the step's "
+    "full sources (model, standing corrections, and the conductivity of the carried correction term), with the "
+    "floor's fraction and mixing, and applied to the whole carried state (no model / correction split); the region is "
+    "recomputed every step and may switch on and off between steps (recorded)")
+#: floor_during_ramp in a series (recorded when it is "off").
+FLOOR_DURING_RAMP_SERIES_NOTE = (
+    "inert in a series: a series is flat-top only (a first slice taking the ramp-up term is refused) and later slices "
+    "never apply the ramp-up term, so the floor never meets it; 'off' and 'apply' give the same series")
 #: The core conductivity correction ``a_eta`` in a series (module docstring; recorded with every slice that uses it).
 CORE_CONDUCTIVITY_SERIES_RULE = (
     "refitted at every fitted slice where the fit frees it (the first-slice fit and each filter fit), under the "
@@ -566,13 +596,37 @@ def _standing_part0(lag, jni_model, cfg, amps, ip, st0, sigma=None):
 
 
 
+def floor_options(cfg):
+    """The q floor's options of ``cfg`` as keyword arguments of :func:`.sawtooth.resistive_floor_steady` and
+    :class:`.sawtooth.ResistiveFloor` (``mixing`` and, where not the defaults, ``edge``, ``fraction`` and
+    ``fraction_mixing``): the arguments :func:`.current_model.assemble` gives the single-slice floor."""
+    return dict(mixing=cfg.floor_mixing, **_cm._floor_edge_kw(cfg))
+
+
+def on_corrected(s, cfg):
+    """Whether the series' floor acts on the corrected state (``floor_state = "corrected"`` under the q floor; module
+    docstring): the region decided on the step's full sources and applied to the whole carried state, no split."""
+    return s.sawtooth == "q_floor" and getattr(cfg, "floor_state", "model") == "corrected"
+
+
+def floor_settings_record(cfg):
+    """RECORD of the floor variant of ``cfg`` where it is not the default one (floor_state, floor_fraction,
+    floor_fraction_mixing, floor_mixing, floor_edge); empty for the default floor."""
+    out = {}
+    for name, default in FLOOR_OPTION_DEFAULTS:
+        v = getattr(cfg, name, default)
+        if v != default:
+            out[name] = v
+    return out
+
+
 def _model_steady(lag, jni_model, ip, s, cfg, rf, sigma=None):
-    """The single-slice core-treated steady state of the model sources ``jni_model`` at the Ip target ``ip`` on the
-    faces ``rf``: the floored steady state under the q floor (:func:`.sawtooth.resistive_floor_steady`, as
-    :func:`.current_model.assemble`), else the plain steady state; ``sigma`` as :func:`_standing_part0`."""
+    """The single-slice core-treated steady state of the sources ``jni_model`` at the Ip target ``ip`` on the
+    faces ``rf``: the floored steady state under the q floor (:func:`.sawtooth.resistive_floor_steady` with the floor's
+    options, as :func:`.current_model.assemble`), else the plain steady state; ``sigma`` as :func:`_standing_part0`."""
     sol = _cm.build_solver(lag, jni_model, abs(float(ip)), sigma=sigma)
     if s.sawtooth == "q_floor":
-        return _saw.resistive_floor_steady(sol, rf, cfg.q_floor)[0]
+        return _saw.resistive_floor_steady(sol, rf, cfg.q_floor, **floor_options(cfg))[0]
     return sol.steady_state(rf)
 
 
@@ -594,11 +648,19 @@ def _single_slice_state(lag, sl, cfg, s, params, ip, rf):
     (what :func:`.current_model.assemble` makes without a supplied state, the series' core treatment in place of
     ``cfg.core_relaxation``), as ``(psi, psi_boundary, part)``: under the q floor the floored steady state of the model
     sources plus the plain steady response of the correction source (``part``, ``(psi, psi_boundary)``, the standing
-    correction part); otherwise the plain steady state with the corrections among the sources (``part`` None).  The
-    conductivity is the one of the parameters' core conductivity correction (:func:`_conductivity`)."""
+    correction part); under the q floor on the corrected state (:func:`on_corrected`) the floored steady state with the
+    corrections among the sources, as :func:`.current_model.assemble` makes it (``part`` None: no split); otherwise the
+    plain steady state with the corrections among the sources (``part`` None).  The conductivity is the one of the
+    parameters' core conductivity correction (:func:`_conductivity`)."""
     jni = _jni(lag, sl.kinetics, sl.sources, params)
     amps = tuple(float(v) for v in _cm.full_params(params)["a_corr"])
     sig = _conductivity(lag, cfg, params)
+    if on_corrected(s, cfg):
+        # every source in one solver, in the order of assemble (bootstrap + driven + corrections, zero when none)
+        jc = (_standing_source(lag, cfg, abs(float(ip)), amps) if any(a != 0.0 for a in amps)
+              else np.zeros_like(np.asarray(lag["phys"]["psi_n"], float)))
+        m = _model_steady(lag, jni + jc, ip, s, cfg, rf, sigma=sig)
+        return np.asarray(m.psi, float), float(m.psi_boundary), None
     if s.sawtooth == "q_floor":
         m = _model_steady(lag, jni, ip, s, cfg, rf, sigma=sig)
         r = _correction_response(lag, jni, cfg, amps, ip, rf, sigma=sig)
@@ -654,7 +716,9 @@ def _refit_state(lag, ref, sl, cfg, s, p_pred, params, amps_prev, ip_pred):
     if a_new == a_old and same_model and not np.any(d_psi) and d_pb == 0.0:
         return CurrentState(rf, end.psi, end.psi_boundary, end.time, meta), amps_prev, None
     meta["ip_A"] = float(ip_new)
-    if s.sawtooth == "q_floor":
+    if s.sawtooth == "q_floor" and not on_corrected(s, cfg):
+        # the model-state floor: the change of the plain correction response joins the standing part (no split on the
+        # corrected state: the whole state is the floored state of every source)
         part = standing_part(end)
         pp0, pb0 = (np.zeros(rf.size - 1), 0.0) if part is None else (np.asarray(part[0], float), float(part[1]))
         meta["standing_correction_part"] = (pp0 + (new[2][0] - old[2][0]), pb0 + (new[2][1] - old[2][1]))
@@ -714,9 +778,13 @@ def standing_part(state):
     return (state.meta or {}).get("standing_correction_part")
 
 
-def advance_q_floor(sol, state, t1, settings, dt, q_floor, sol_standing=None):
+def advance_q_floor(sol, state, t1, settings, dt, q_floor, sol_standing=None, options=None, corrected=False):
     """Advance ``state`` to ``t1`` with the q floor (the default core treatment, module docstring); ``sol`` carries the
-    MODEL sources only.
+    MODEL sources only, or with ``corrected`` (floor_state "corrected") every source of the interval (model and
+    standing corrections), and then the floor's region is decided on them and applied to the whole state
+    (``sol_standing`` must be None: no split).  ``options``: the floor's options (:func:`floor_options`; None: the
+    default floor), applied on every step through :class:`.sawtooth.ResistiveFloor` with its region decided per step
+    (the region searched with them, the cap and, with mixing, the solver's non-inductive modifier on that region).
 
     Every step uses the resistivity of :class:`.sawtooth.ResistiveFloor` with its region decided per step -- inside
     the single-slice flattening region of ``sol``'s sources at the step's start time
@@ -748,9 +816,12 @@ def advance_q_floor(sol, state, t1, settings, dt, q_floor, sol_standing=None):
     fraction of Ip moved from inside the region at the end time to outside it (0 where there is no region), made in a
     guard (a failure is recorded with ``floor_effect_computed`` False and never ends the series); also the floor's
     branch on every step (``branch_steps``, count per branch) and the smallest distance of the plain steady state's
-    axis q from the floor over the steps."""
+    axis q from the floor over the steps.  Also, per step (:func:`_step_switch_record`): whether the floor acted, the
+    region's outer edge, the number of switches between consecutive steps and the range of the edge."""
+    if corrected and sol_standing is not None:
+        raise ValueError("the floor on the corrected state acts on the whole state: no standing solver (no split)")
     acc = dict(n_steps=0, n_acted=0, regions=[])
-    mod = _saw.ResistiveFloor(sol, q_floor)
+    mod = _saw.ResistiveFloor(sol, q_floor, **(options or {}))
     sol_f = mod.with_solver()
     whole = state
     if sol_standing is not None:
@@ -777,7 +848,9 @@ def advance_q_floor(sol, state, t1, settings, dt, q_floor, sol_standing=None):
     e_mod = sol.advance(state, t1, dt=dt, scheme=settings.scheme) if sol_standing is not None else None
     try:
         effect = _interval_floor_effect(sol, sol_f, e_mod, end, q_end, q_floor, r_out=acc["regions"][-1]["rho_inv"],
-                                        advance_plain=lambda: sol.advance(state, t1, dt=dt, scheme=settings.scheme))
+                                        advance_plain=lambda: sol.advance(state, t1, dt=dt, scheme=settings.scheme),
+                                        reference=(INTERVAL_FLOOR_EFFECT_REFERENCE_CORRECTED if corrected else
+                                                   INTERVAL_FLOOR_EFFECT_REFERENCE))
     except _fit.RECORD_ERRORS as exc:  # a record's numerical failure never ends a series; others raise
         effect = dict(floor_effect_computed=False, floor_effect_reason=f"{type(exc).__name__}: {exc}"[:300])
     if sol_standing is not None:
@@ -792,6 +865,11 @@ def advance_q_floor(sol, state, t1, settings, dt, q_floor, sol_standing=None):
     if sol_standing is not None:
         common["standing_corrections"] = ("standing part advanced with the plain resistivity, the floor on the model "
                                           "part only")
+    if corrected:
+        common.update(floor_state="corrected", standing_corrections=CORRECTED_FLOOR_SERIES_RULE)
+    for k, v in (options or {}).items():
+        if dict(FLOOR_KW_DEFAULTS).get(k) != v:
+            common[f"floor_{k}"] = v                 # the floor's options where not the defaults (a record)
     radii = [r["rho_inv"] for r in acc["regions"][:-1] if r["rho_inv"] is not None]
     r_end = acc["regions"][-1]
     core = dict(common, acted=bool(acc["n_acted"]), rho_floor=r_end["rho_inv"],
@@ -805,8 +883,24 @@ def advance_q_floor(sol, state, t1, settings, dt, q_floor, sol_standing=None):
         core.update(_step_branch_record(acc["regions"], q_floor))
     except _fit.RECORD_ERRORS as exc:  # a record's numerical failure never ends a series; others raise
         core.update(branch_steps=None, branch_steps_reason=f"{type(exc).__name__}: {exc}"[:300])
+    core.update(_step_switch_record(acc["regions"]))
     core.update(effect)
     return end, core
+
+
+def _step_switch_record(regions):
+    """RECORD of the floor on every diffusion step of one interval (the regions the steps used): whether it acted on
+    each step (``floor_acted_steps``), the region's outer edge on each step (``rho_floor_steps``, the domain's rho;
+    None where it did not act), the number of switches on or off between consecutive steps (``n_floor_switches``) and
+    the range of the edge over the steps where it acted (``rho_floor_range_steps``, None where it never acted).
+    Nothing reads it."""
+    used = regions[:-1]
+    acted = [bool(r["k"] > 0) for r in used]
+    edges = [None if r["rho_inv"] is None else float(r["rho_inv"]) for r in used]
+    on = [e for e in edges if e is not None]
+    return dict(floor_acted_steps=acted, rho_floor_steps=edges,
+                n_floor_switches=int(sum(1 for a, b in zip(acted[:-1], acted[1:]) if a != b)),
+                rho_floor_range_steps=[min(on), max(on)] if on else None)
 
 
 def _step_branch_record(regions, q_floor):
@@ -836,26 +930,33 @@ INTERVAL_FLOOR_EFFECT_KEYS = ("q_axis_model_end", "q_axis_no_floor_end", "q_min_
 #: The reference of the interval's floor-effect record (also where that record failed).
 INTERVAL_FLOOR_EFFECT_REFERENCE = ("the same interval advanced from the same carried state without the floor "
                                    "(model sources, before the corrections)")
+#: The same reference with the floor on the corrected state (floor_state "corrected").
+INTERVAL_FLOOR_EFFECT_REFERENCE_CORRECTED = ("the same interval advanced from the same carried state without the "
+                                             "floor (every source: model and standing corrections)")
 
 
-def _interval_floor_effect(sol, sol_f, plain_end, end, q_end, q_floor, r_out="crossing", advance_plain=None):
+def _interval_floor_effect(sol, sol_f, plain_end, end, q_end, q_floor, r_out="crossing", advance_plain=None,
+                           reference=None):
     """RECORD of the floor's effect over one interval: the model end state (``end``, with the floor; ``sol_f`` the
     solver that made it) against the same interval advanced without the floor (``plain_end``, ``sol``; when it is
     None it is made here by ``advance_plain()``, inside this record's guard); the current moved is counted across
     ``r_out`` (the region's edge, None for no region; ``"crossing"``: the outermost upward crossing of the end state's
     q).  A numerical failure (:data:`.fit.RECORD_ERRORS`) is recorded, not raised: its own keys only
     (:data:`INTERVAL_FLOOR_EFFECT_KEYS`) with ``floor_effect_computed=True``, or, on such a failure, NaN values with ``floor_effect_computed=False`` and
-    the reason (``floor_effect_reason``)."""
+    the reason (``floor_effect_reason``).  ``reference``: the text of the reference (None:
+    :data:`INTERVAL_FLOOR_EFFECT_REFERENCE`)."""
+    ref_text = INTERVAL_FLOOR_EFFECT_REFERENCE if reference is None else reference
     try:
         if plain_end is None:
             plain_end = advance_plain()
         out = _interval_floor_effect_values(sol, sol_f, plain_end, end, q_end, q_floor, r_out)
         out = {k: out[k] for k in INTERVAL_FLOOR_EFFECT_KEYS}
+        out["floor_effect_reference"] = ref_text
         out["floor_effect_computed"] = True
         return out
     except _fit.RECORD_ERRORS as exc:  # a record's numerical failure never ends a series; others raise
         out = dict.fromkeys(INTERVAL_FLOOR_EFFECT_KEYS, float("nan"))
-        out.update(floor_effect_reference=INTERVAL_FLOOR_EFFECT_REFERENCE, floor_effect_computed=False,
+        out.update(floor_effect_reference=ref_text, floor_effect_computed=False,
                    floor_effect_reason=f"{type(exc).__name__}: {exc}"[:300])
         return out
 
@@ -1058,16 +1159,24 @@ def _slice_record(fm, res, sl, label, extra=None):
 
 
 @_rows.keep_constraints()        # the solver's constraint set kept between score calls (solver_rows; no value changes)
-def check_series_model_settings(cfg):
-    """Refuse (NotImplementedError; changes nothing) the current-model settings a series does not carry yet: any of
-    :data:`.current_model.SUPPLIED_STATE_MODEL_DEFAULTS` (floor_state, floor_fraction, floor_fraction_mixing,
-    floor_mixing, floor_edge, floor_during_ramp, core_radius) other than its default (:data:`SERIES_NOT_CARRIED`).
-    Called when a series starts (:func:`run_series`), before any solve and before the first slice's core setting is
-    derived from ``cfg``."""
+def check_series_model_settings(cfg, s=None):
+    """Refuse (changes nothing) the current-model settings a series does not carry yet: any of
+    :data:`.current_model.SUPPLIED_STATE_MODEL_DEFAULTS` (core_radius) other than its default (NotImplementedError,
+    :data:`SERIES_NOT_CARRIED`); and, with the series settings ``s`` given, the q floor's options
+    (:data:`FLOOR_OPTION_DEFAULTS`, floor_during_ramp) other than their defaults when the series has no q floor
+    (``sawtooth`` other than "q_floor"; ValueError).  Called when a series starts (:func:`run_series`), before any solve
+    and before the first slice's core setting is derived from ``cfg``."""
     bad = _cm.supplied_state_settings_refused(cfg)
     if bad:
         raise NotImplementedError("the current-model settings " + ", ".join(bad) + " are refused in a series: "
                                   + SERIES_NOT_CARRIED)
+    if s is not None and s.sawtooth != "q_floor":
+        opts = [f"{k}={v!r}" for k, v in floor_settings_record(cfg).items()]
+        if getattr(cfg, "floor_during_ramp", "apply") != "apply":
+            opts.append(f"floor_during_ramp={cfg.floor_during_ramp!r}")
+        if opts:
+            raise ValueError("the current-model settings " + ", ".join(opts) + " are options of the q floor: refused "
+                             f"in a series with sawtooth={s.sawtooth!r} (no q floor)")
 
 
 def run_series(fm, slices: List[SliceData], cfg, settings=None, start_psi=None, initial_profiles=None,
@@ -1130,7 +1239,7 @@ def _run_series(fm, slices, cfg, settings=None, start_psi=None, initial_profiles
     """:func:`run_series` inside its speed scope."""
     s = settings or SeriesSettings()
     check_series_settings(s)          # again at the start: a settings object changed after it was built
-    check_series_model_settings(cfg)  # the single-slice core options a series does not carry yet
+    check_series_model_settings(cfg, s)  # the single-slice core options a series does not carry yet
     t_all = time.perf_counter()
     n_solves0 = fm.n_solves
     its0 = len(getattr(fm, "iteration_log", None) or [])
@@ -1139,6 +1248,15 @@ def _run_series(fm, slices, cfg, settings=None, start_psi=None, initial_profiles
         raise ValueError("slice times must increase strictly")
     out = dict(settings=s.as_dict(), model_settings=cfg.as_dict(), slices=[], times=times.tolist(),
                ip_convention=IP_CONVENTION, solver=fm.solver_record(), frame=fm.orientation.record())
+    # the q floor's variant on every interval and steady state (module docstring); recorded where not the default
+    corrected = on_corrected(s, cfg)
+    fopts = floor_options(cfg)
+    if floor_settings_record(cfg):
+        out["floor_variant"] = dict(floor_settings_record(cfg),
+                                    rule=CORRECTED_FLOOR_SERIES_RULE if corrected else
+                                    "the floor on the model state with the options given, as in a single-slice fit")
+    if getattr(cfg, "floor_during_ramp", "apply") != "apply":
+        out["floor_during_ramp"] = dict(value=cfg.floor_during_ramp, note=FLOOR_DURING_RAMP_SERIES_NOTE)
     out["zeff_series"] = check_zeff_series(slices, s.zeff_series_source, s.zeff_source_schedule)
     zeff_flags = set(out["zeff_series"].get("failing_slices") or []) | set(out["zeff_series"].get("unverified_slices")
                                                                          or [])
@@ -1351,7 +1469,8 @@ def _run_series(fm, slices, cfg, settings=None, start_psi=None, initial_profiles
         if any(a != 0.0 for a in a0):
             st_amps = a0
     meta0 = dict(initial_mode=mode, ip_A=ip_c0)
-    if st_amps is not None and s.sawtooth == "q_floor":
+    if st_amps is not None and s.sawtooth == "q_floor" and not corrected:
+        # the model-state floor: the first slice's standing part (no split on the corrected state)
         meta0["standing_correction_part"] = _standing_part0(lag_prev, jni_prev, cfg0, st_amps, ip_c0, st0,
                                                             sigma=_conductivity(lag_prev, cfg0, params0))
     carried = CurrentState(st0.rho_faces, st0.psi, st0.psi_boundary, times[0], meta0)
@@ -1437,8 +1556,8 @@ def _run_series(fm, slices, cfg, settings=None, start_psi=None, initial_profiles
                 if "standing" not in shapes_prev:
                     shapes_prev["standing"] = _standing_source(lag_prev, cfg, ip0, st_amps)
                 m0, m1 = jni_prev + shapes_prev["standing"], jni1 + _standing_source(lag, cfg, ip1, st_amps)
-                if s.sawtooth != "q_floor":
-                    j0, j1 = m0, m1
+                if s.sawtooth != "q_floor" or corrected:
+                    j0, j1 = m0, m1          # one solver with every source (no core treatment, or the corrected floor)
             # the conductivity at both ends: the carried core conductivity correction where the prediction carries one
             # (each end on its own geometry), else each slice's own
             if "sigma" not in shapes_prev:
@@ -1446,12 +1565,18 @@ def _run_series(fm, slices, cfg, settings=None, start_psi=None, initial_profiles
             sg0, sg1 = shapes_prev["sigma"], _conductivity(lag, cfg, p_pred)
             sol, info = interval_solver(lag_prev, lag, j0, j1, tp, t1, ip0, ip1, sigma0=sg0, sigma1=sg1)
             core = None
-            if s.sawtooth == "q_floor":
+            if corrected:
+                # floor_state "corrected" (CORRECTED_FLOOR_SERIES_RULE): the region decided every step on the solver
+                # with every source and applied to the whole carried state
+                end, core = advance_q_floor(sol, carried, t1, s, s.dt_max, cfg.q_floor, options=fopts, corrected=True)
+                events, states = [], []
+            elif s.sawtooth == "q_floor":
                 # the floor acts on the model state after every step; the standing corrections' part is advanced with
                 # the plain resistivity (advance_q_floor)
                 sol_s = (interval_solver(lag_prev, lag, m0, m1, tp, t1, ip0, ip1, sigma0=sg0, sigma1=sg1)[0]
                          if st_amps is not None else None)
-                end, core = advance_q_floor(sol, carried, t1, s, s.dt_max, cfg.q_floor, sol_standing=sol_s)
+                end, core = advance_q_floor(sol, carried, t1, s, s.dt_max, cfg.q_floor, sol_standing=sol_s,
+                                            options=fopts)
                 events, states = [], []
             else:
                 end, events, states = advance_plain(sol, carried, t1, s, s.dt_max)

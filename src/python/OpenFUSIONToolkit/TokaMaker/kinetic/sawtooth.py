@@ -155,11 +155,13 @@ snapped to a grid face (the first face whose steady state meets the floor) and t
 axis.
 
 In a time series (:mod:`.series`) the region is decided per diffusion step (:class:`ResistiveFloor` with
-``rho_inv=None``): on every step the region is the single-slice region of that step's model sources at the step's
-start time (the region a single-slice fit would use for those sources), so the core current relaxes toward the
-single-slice floored state of the same sources; q is not held at the floor.  The region does not depend on the
-evolving state (which is read only for the refusal at the domain edge and the record), so it does not switch on and
-off from step to step (FUSE's rule, from the previous step's q, does).
+``rho_inv=None``): on every step the region is the single-slice region of the solver's sources at the step's start
+time (the region a single-slice fit would use for those sources, with the floor's mixing, edge, fraction and
+fraction mixing), and the cap and the mixing of that step use it, so the core current relaxes toward the single-slice
+floored state of the same sources; q is not held at the floor.  The region does not depend on the evolving state
+(which is read only for the refusal at the domain edge and the record): it changes only as the sources change in
+time, and the floor switches on or off between steps only where the steady state of the sources crosses from one
+branch to another (FUSE's rule, from the previous step's q, switches with the state itself).
 
 The floor needs no sawtooth parameter, crash time or amplitude.  It is a time-averaged model of a sawtoothing core,
 not a clamp.  A state whose q is below the floor at the domain edge is refused (:class:`QFloorRefused`; FUSE has no
@@ -440,9 +442,9 @@ class ResistiveFloor:
     ``[rho_inner, rho_inv]`` the conductivity is the solver's conductivity AT the region's outer edge ``rho_inv``; a
     cell cut by an edge of the region takes the overlap-weighted conductivity.  With ``mixing`` other than ``"none"``
     (:data:`FLOOR_MIXINGS`) it also mixes the non-inductive current in the region (eq. F2; :meth:`mix_noninductive`),
-    and :meth:`with_solver` attaches both.  ``mixing``, ``edge``, ``fraction`` and ``fraction_mixing`` are defined
-    for a fixed region only: with the region decided per step (``rho_inv=None``) any of them other than its default
-    is refused.
+    and :meth:`with_solver` attaches both.  ``mixing``, ``edge``, ``fraction`` and ``fraction_mixing`` apply to a
+    fixed region and to the region decided per step (``rho_inv=None``) alike: per step, the region is searched with
+    them (:func:`resistive_floor_steady`) and the step's cap and mixing use that region.
 
     For :class:`~.diffusion.CurrentDiffusion` (``resistivity_modifier``; :meth:`with_solver` attaches it to a copy
     of a solver).  The region is either fixed (``rho_inv=...`` with ``rho_inner``, default 0: the steady state,
@@ -485,22 +487,44 @@ class ResistiveFloor:
         if edge == "smooth" and self.rho_inner != 0.0:
             raise ValueError("the smooth edge is defined for a region from the axis only (rho_inner = 0)")
         self.edge = edge
-        if self.rho_inv is None and (self.mixing != "none" or self.edge != "sharp" or self.fraction != 1.0
-                                     or self.fraction_mixing != "complete"):
-            raise ValueError("the q floor's region decided per step (rho_inv=None) takes mixing \"none\", edge "
-                             "\"sharp\", fraction 1 and fraction_mixing \"complete\" only: mixing, edge, fraction "
-                             "and fraction_mixing are defined for a fixed region (rho_inv given)")
 
-    def cap_weights(self, faces):
+    def _steady_kw(self):
+        """The options of this floor as arguments of :func:`resistive_floor_steady` (only those that are not its
+        defaults, so the default floor's call is the call without them)."""
+        kw = {}
+        if self.mixing != "none":
+            kw["mixing"] = self.mixing
+        if self.edge != "sharp":
+            kw["edge"] = self.edge
+        if self.fraction != 1.0:
+            kw["fraction"] = self.fraction
+        if self.fraction_mixing != "complete":
+            kw["fraction_mixing"] = self.fraction_mixing
+        return kw
+
+    def _edges(self, state):
+        """``(rho_inner, rho_inv)`` of the region in use: the fixed region, or with the region decided per step the
+        region of :meth:`region_info` at ``state`` (``(None, None)`` where the floor does not act there)."""
+        if self.rho_inv is not None:
+            return self.rho_inner, self.rho_inv
+        if state is None:
+            raise ValueError("the time-dependent q floor needs the state at the start of the step")
+        info = self.region_info(state)
+        if info["rho_inv"] is None:
+            return None, None
+        return info["rho_inner"], info["rho_inv"]
+
+    def cap_weights(self, faces, rho_inv=None):
         """The cells' weights ``w`` of the cap (``sigma_cell -> w sigma(rho_inv) + (1 - w) sigma_cell``): the overlap
         with the region (``"sharp"``) or the cell averages of the window of eq. F3 (``"smooth"``); with a fraction
-        ``f < 1`` (eq. F4) the overlap times ``f``."""
+        ``f < 1`` (eq. F4) the overlap times ``f``.  ``rho_inv``: the region's outer edge (None: the fixed one)."""
+        r = self.rho_inv if rho_inv is None else float(rho_inv)
         if self.fraction < 1.0:
-            return self.fraction * _overlap_weights(faces, 0.0, self.rho_inv)
+            return self.fraction * _overlap_weights(faces, 0.0, r)
         if self.edge == "smooth":
             f = np.asarray(faces, float)
-            return _smooth_edge_weights(f, self.rho_inv, edge_width(self.rho_inv, f[-1]))
-        return _overlap_weights(faces, self.rho_inner, self.rho_inv)
+            return _smooth_edge_weights(f, r, edge_width(r, f[-1]))
+        return _overlap_weights(faces, self.rho_inner, r)
 
     def region_info(self, state):
         """The region at the time of ``state`` under the time-dependent rule: ``dict(k, rho_inv, rho_inner, branch,
@@ -521,8 +545,9 @@ class ResistiveFloor:
         rf = np.asarray(state.rho_faces, float)
         # the state's own q: the refusal at the domain edge and its branch, for the record only
         reg = floor_region(rf, q, self.q_floor)
-        # the region: the single-slice region of the step's sources at this time (module docstring)
-        _, rs, _ = resistive_floor_steady(self.solver, rf, self.q_floor, t=state.time)
+        # the region: the single-slice region of the step's sources at this time, with this floor's options (module
+        # docstring)
+        _, rs, _ = resistive_floor_steady(self.solver, rf, self.q_floor, t=state.time, **self._steady_kw())
         common = dict(state_branch=reg["branch"], q_axis_model_steady=rs["q_axis_before"],
                       q_min_model_steady=rs["q_min_before"],
                       q_floor_met_steady=rs["q_floor_met_floored_uncorrected"],
@@ -543,19 +568,13 @@ class ResistiveFloor:
         return info["k"], info["rho_inv"]
 
     def __call__(self, t, rho_cells, eta, state):
-        if self.rho_inv is not None:
-            r_in, r_out = self.rho_inner, self.rho_inv
-        else:
-            if state is None:
-                raise ValueError("the time-dependent q floor needs the state at the start of the step")
-            info = self.region_info(state)
-            if info["rho_inv"] is None:
-                return eta
-            r_in, r_out = info["rho_inner"], info["rho_inv"]
+        r_in, r_out = self._edges(state)
+        if r_out is None:
+            return eta
         faces = np.asarray(state.rho_faces, float) if state is not None else self.rho_faces
         if self.edge == "smooth" or self.fraction < 1.0:
             # the smooth edge (eq. F3) or the partial flattening (eq. F4): the cut-cell formula with these weights
-            w = self.cap_weights(faces)
+            w = self.cap_weights(faces, r_out)
             if not np.any(w > 0.0):
                 return eta
             eta = np.array(eta, dtype=float)
@@ -574,17 +593,19 @@ class ResistiveFloor:
         eta[cut] = 1.0 / (w[cut] * s_r + (1.0 - w[cut]) / eta[cut])
         return eta
 
-    def mixing_weights(self, faces):
+    def mixing_weights(self, faces, rho_inv=None, rho_inner=None):
         """The cells' mixing weights ``w`` of eq. F2 (``"complete"``: the overlap with the region; ``"tapered"``: the
         cell average of ``(1 - (rho / rho_inv)^2)^2``; ``"none"``: zero).  With a fraction ``f < 1`` (eq. F4): the
         overlap times ``f`` (``fraction_mixing`` "complete") or the tapered weights times ``f`` ("tapered"), whatever
-        ``mixing`` says."""
+        ``mixing`` says.  ``rho_inv`` / ``rho_inner``: the region's edges (None: the fixed ones)."""
+        r = self.rho_inv if rho_inv is None else float(rho_inv)
+        r_in = self.rho_inner if rho_inner is None else float(rho_inner)
         if self.fraction < 1.0:
-            return _fraction_mixing_weights(faces, self.rho_inv, self.fraction, self.fraction_mixing)
+            return _fraction_mixing_weights(faces, r, self.fraction, self.fraction_mixing)
         if self.mixing == "complete":
-            return _overlap_weights(faces, self.rho_inner, self.rho_inv)
+            return _overlap_weights(faces, r_in, r)
         if self.mixing == "tapered":
-            return _tapered_weights(faces, self.rho_inv)
+            return _tapered_weights(faces, r)
         return np.zeros(len(faces) - 1)
 
     @property
@@ -595,9 +616,13 @@ class ResistiveFloor:
     def mix_noninductive(self, t, rho_cells, jni, weight, state):
         r"""The non-inductive current mixed in the region (module docstring, eq. F2): the diffusion's
         ``noninductive_modifier``.  ``jni``: <J_NI.B> on the cells; ``weight``: their source weights
-        ``V' h / (2 pi F^2)`` (:func:`mix_in_region`)."""
+        ``V' h / (2 pi F^2)`` (:func:`mix_in_region`).  With the region decided per step: the region of the step's
+        start state (the one the resistivity uses on the same step); none where the floor does not act there."""
+        r_in, r_out = self._edges(state)
+        if r_out is None:
+            return jni
         faces = np.asarray(state.rho_faces, float) if state is not None else self.rho_faces
-        return mix_in_region(jni, weight, self.mixing_weights(faces))
+        return mix_in_region(jni, weight, self.mixing_weights(faces, r_out, r_in))
 
     def with_solver(self):
         """A shallow copy of the solver with this modifier as its ``resistivity_modifier`` and, with mixing, its

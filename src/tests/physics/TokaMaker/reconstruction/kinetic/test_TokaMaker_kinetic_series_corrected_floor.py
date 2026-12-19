@@ -286,19 +286,19 @@ def test_the_current_stays_continuous_across_a_switch():
 
 
 
-# ============================================================== records of a supplied floored state
+# ============================================================== a supplied floored state
 SUPPLIED_FLOOR_CASES = dict(model=(dict(), 1.0), model_mixing=(dict(floor_mixing="complete"), 1.0),
                             corrected=(CANDIDATE, 1.0), smooth_edge_last_cell=(dict(floor_edge="smooth"), 2.25))
 
 
 @pytest.mark.parametrize("case", list(SUPPLIED_FLOOR_CASES))
-def test_a_supplied_floored_state_records_the_floored_profiles_and_changes_no_result(monkeypatch, case):
-    """A supplied state (a later slice of a series) whose core record says the q floor acted is assembled with the
-    single-slice records of the floored state: conductivity, loop voltage, the current parts and fractions (the floor's
-    mixing included) are those of the single-slice assembly of the same state (1e-12, round-off).  Records only: the
-    assembled current, q, the core record and every other output are those without the floor's resistivity, bit for
-    bit.  Where the floor's smooth band reaches the last cell the records and the solve differ at the edge, and the
-    assembly says so."""
+def test_a_supplied_floored_state_is_assembled_as_the_single_slice_floored_state(monkeypatch, case):
+    """A supplied state (a later slice of a series) whose core record says the q floor acted is assembled as the single
+    slice assembles the same floored state: the current, q, conductivity, loop voltage, current parts and fractions
+    (the floor's mixing included) are those of the single-slice assembly (1e-12, round-off), also where the floor's
+    smooth band reaches the last cell (the last cell's cut-off flux and the outer layer's loop voltage with the floored
+    resistivity).  Where the region does not reach the last cell, the assembled current and q are those without the
+    floor's resistivity, bit for bit.  Nothing records a difference between the two routes (there is none)."""
     kw, ip_f = SUPPLIED_FLOOR_CASES[case]
     lag, kin, src, _ = RF._assemble_inputs()
     cfg = SD._cfg(q_floor=1.0, **kw)
@@ -312,29 +312,33 @@ def test_a_supplied_floored_state_records_the_floored_profiles_and_changes_no_re
                               core=dict(core0, floor_state=cfg.floor_state)))
     asm1 = CM.assemble(lag, kin, src, params, cfg, ST.IP_LOW_Q * ip_f, state=state)
     with monkeypatch.context() as m:
-        m.setattr(CM, "_supplied_floor_solver", lambda *a, **k: None)          # the assembly without the records
+        m.setattr(CM, "_supplied_floor_solver", lambda *a, **k: None)          # the assembly without the floor
         plain = CM.assemble(lag, kin, src, params, cfg, ST.IP_LOW_Q * ip_f, state=state)
+    for key in ("jphi", "jdotb", "jphi_cmp"):
+        np.testing.assert_allclose(asm1[key], asm0[key], rtol=1e-12, atol=1e-12 * np.max(np.abs(asm0[key])))
+    np.testing.assert_allclose(asm1["q_model"]["q"], asm0["q_model"]["q"], rtol=1e-12)
+    for key in ("conductivity", "v_loop", "jdotb"):
+        np.testing.assert_allclose(asm1["profiles_rho"][key], asm0["profiles_rho"][key], rtol=1e-12,
+                                   atol=1e-12 * np.max(np.abs(asm0["profiles_rho"][key])))
+    assert asm1["v_loop"] == pytest.approx(asm0["v_loop"], rel=1e-12)
+    assert asm1["outer_layer_current_A"] == pytest.approx(asm0["outer_layer_current_A"], rel=1e-12)
+    assert set(asm1["fractions"]) == set(asm0["fractions"])
+    for key, v in asm0["fractions"].items():
+        assert asm1["fractions"][key] == pytest.approx(v, rel=1e-12, abs=1e-12)
+    assert ("floor_mixing" in asm0["fractions"]) is (case in ("model_mixing", "corrected"))
+    assert "floor_mixing" not in plain["fractions"]
+    assert "q floor acted" in asm1["correction_form"] and "q floor" not in plain["correction_form"]
+    assert not np.allclose(plain["profiles_rho"]["conductivity"], asm0["profiles_rho"]["conductivity"], rtol=1e-6)
+    assert not any(k.startswith("supplied_floor") for k in asm1)
+    if case == "smooth_edge_last_cell":
+        # the floor's band reaches the last cell: the floored resistivity there changes the solve
+        assert asm1["v_loop"] != plain["v_loop"]
+        assert not np.array_equal(asm1["jphi"], plain["jphi"])
+        return
     for key in ("jphi", "p", "jdotb", "jdotb_ni", "kappa", "jphi_cmp", "li3_diffusion", "outer_layer_current_A"):
         np.testing.assert_array_equal(asm1[key], plain[key])
     np.testing.assert_array_equal(asm1["q_model"]["q"], plain["q_model"]["q"])
     assert asm1["core"] == plain["core"]
-    assert ("floor_mixing" in asm1["fractions"]) is ("floor_mixing" in asm0["fractions"])
-    assert ("floor_mixing" in asm0["fractions"]) is (case in ("model_mixing", "corrected"))
-    assert "floor_mixing" not in plain["fractions"]
-    assert "q floor acted" in asm1["correction_form"] and "q floor" not in plain["correction_form"]
-    if case == "smooth_edge_last_cell":
-        e = asm1["supplied_floor_edge"]
-        assert e["v_loop_boundary_solve"] == plain["v_loop"] and e["v_loop_boundary_floored"] == asm1["v_loop"]
-        assert asm1["v_loop"] != plain["v_loop"]
-        return
-    assert "supplied_floor_edge" not in asm1
-    for key in ("conductivity", "v_loop"):
-        np.testing.assert_allclose(asm1["profiles_rho"][key], asm0["profiles_rho"][key], rtol=1e-12)
-    assert set(asm1["fractions"]) == set(asm0["fractions"])
-    for key, v in asm0["fractions"].items():
-        assert asm1["fractions"][key] == pytest.approx(v, rel=1e-12, abs=1e-12)
-    assert asm1["v_loop"] == pytest.approx(asm0["v_loop"], rel=1e-12)
-    assert not np.allclose(plain["profiles_rho"]["conductivity"], asm0["profiles_rho"]["conductivity"], rtol=1e-6)
 
 
 # ============================================================== signs

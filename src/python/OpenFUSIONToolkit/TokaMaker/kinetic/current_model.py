@@ -142,8 +142,9 @@ solved state belongs to that input, not exactly to that assembly (the difference
 size of the pass residual).
 
 A supplied current state (``state_fn``; the time-dependent path of a time-series reconstruction) replaces the
-steady state: the profiles are then those of that state on the current geometry, and the state's own core record
-(``meta["core"]``) is the core record of the assembly.  The state then carries the corrections' response itself
+steady state: the profiles are then those of that state on the current geometry (with the q floor's resistivity on
+the region its core record gives, where that record says the floor acted, as in the single slice), and the state's own
+core record (``meta["core"]``) is the core record of the assembly.  The state then carries the corrections' response itself
 (the time series: the standing corrections, :mod:`.series`): a state function marked ``takes_parameters``
 (:func:`call_state_fn`) receives the parameters and makes the state of their amplitudes, and the state records the
 amplitudes whose response it holds (``meta["standing_correction_source"]``), which the assembly books as the
@@ -1414,10 +1415,10 @@ def assemble(lag, kin, src, params, cfg, ip, state=None):
     carries the corrections' response itself (module docstring): nothing is added to it, and the non-inductive profile
     books the amplitudes it records (``meta["standing_correction_source"]``) as the correction source; the parameters'
     amplitudes must be those or zero.  A state without that record is accepted only with zero corrections.  A supplied
-    state whose core record says the q floor acted is recorded as the floored state it is (conductivity, loop voltage,
-    current parts and fractions, the floor's mixing included; :func:`_supplied_floor_solver`, a record only: the
-    assembled current and q are those without the floor's resistivity; ``supplied_floor_edge`` where the two differ at
-    the domain edge).
+    state whose core record says the q floor acted is assembled as the single slice assembles its floored state
+    (:func:`_supplied_floor_solver`): with the floor's resistivity on the recorded region, and its mixing, in the
+    profiles of the solve (the last cell's cut-off flux and the outer layer's loop voltage included, where the region
+    reaches the last cell) and in the records (conductivity, loop voltage, current parts and fractions).
 
     Returns a dict with the knots ``x`` (psi_N) and their ``rho_knots``, ``jphi`` [A/m^2] and the
     full-frame pressure ``p`` [Pa] on them, ``jphi_cmp`` on the fixed comparison grid ``rho_cmp``, the
@@ -1541,8 +1542,6 @@ def assemble(lag, kin, src, params, cfg, ip, state=None):
     sig_l = _interp(ge, sig_use, lx, log=True)
     saw = dict(active=False)
     sol_prof = sol
-    sol_rec = None          # a supplied floored state: the solver of its records (_supplied_floor_solver)
-    supplied_floor_failed = None
     corr_form = None
     if state is not None:
         if state.psi.size != cfg.n_cells:
@@ -1550,14 +1549,14 @@ def assemble(lag, kin, src, params, cfg, ip, state=None):
         rf = state.rho_faces
         saw.update(mode="supplied state (time-dependent path)")
         floor_rec = dict((state.meta or {}).get("core") or dict(core_relaxation="supplied state (no core record)"))
-        try:
-            sol_rec = _supplied_floor_solver(lag, sol, jbs + jcd, ipv, sig_use, state, floor_rec, cfg)
-        except _SUPPLIED_FLOOR_RECORD_ERRORS as exc:   # a record's failure never ends a fit; the records stay unfloored
-            sol_rec = None
-            supplied_floor_failed = f"{type(exc).__name__}: {exc}"[:300]
+        # a state advanced with the q floor: its profiles with the floor's resistivity (and mixing) on the recorded
+        # region, as the single slice makes the profiles of its floored state
+        sol_floor = _supplied_floor_solver(lag, sol, jbs + jcd, ipv, sig_use, state, floor_rec, cfg)
+        if sol_floor is not None:
+            sol_prof = sol_floor
         if corr_shapes:
             corr_form = "steady response held in the supplied state (time series: the standing corrections)"
-            if sol_rec is not None:
+            if sol_floor is not None:
                 corr_form += ("; the q floor acted on the whole state (floor_state 'corrected')"
                               if floor_rec.get("floor_state") == "corrected" else
                               "; the q floor acted on the model part only, the corrections' response is not floored")
@@ -1612,25 +1611,6 @@ def assemble(lag, kin, src, params, cfg, ip, state=None):
         saw.update(mode="none (steady state, q unconstrained)")
     prof = sol_prof.profiles(state)
     rate_layer = prof["v_loop_boundary"] / (2.0 * np.pi)
-    # the profiles of the records (conductivity, loop voltage, current parts and fractions): those of the solve, or for
-    # a supplied floored state those with the floor's resistivity (and mixing) it was advanced with
-    # (_supplied_floor_solver; RECORD only: the assembled current, q and every other output stay those of ``prof``)
-    prof_r, rate_r, sol_pr = prof, rate_layer, sol_prof
-    edge_rec = None
-    if sol_rec is not None:
-        try:
-            prof_rec = sol_rec.profiles(state)
-        except _SUPPLIED_FLOOR_RECORD_ERRORS as exc:   # a record's failure never ends a fit; the records stay unfloored
-            prof_rec = None
-            supplied_floor_failed = f"{type(exc).__name__}: {exc}"[:300]
-    if sol_rec is not None and prof_rec is not None:
-        sol_pr, prof_r = sol_rec, prof_rec
-        rate_r = prof_r["v_loop_boundary"] / (2.0 * np.pi)
-        if prof_r["v_loop_boundary"] != prof["v_loop_boundary"] or not np.array_equal(prof_r["jdotb"], prof["jdotb"]):
-            edge_rec = dict(v_loop_boundary_solve=float(prof["v_loop_boundary"]),
-                            v_loop_boundary_floored=float(prof_r["v_loop_boundary"]),
-                            max_abs_jdotb_change=float(np.max(np.abs(prof_r["jdotb"] - prof["jdotb"]))),
-                            note=SUPPLIED_FLOOR_EDGE_NOTE)
     # knots of this pass (from this pass's equilibrium) and the fixed comparison grid
     if cfg.knots is not None:
         xk = np.asarray(cfg.knots, dtype=float)
@@ -1698,15 +1678,15 @@ def assemble(lag, kin, src, params, cfg, ip, state=None):
                                 else np.zeros_like(xc))
     if ramp_fn is not None:
         parts_c["ramp"] = np.asarray(ramp["jdotb"], dtype=float)       # the ramp-up term, exact on the cells
-    mixing = getattr(sol_pr, "noninductive_modifier", None) is not None
+    mixing = getattr(sol_prof, "noninductive_modifier", None) is not None
     if mixing:
         # the change the floor's mixing (sawtooth eq. F2) made to the cells' source: exactly what the solver adds
         # (its source with the mixing minus without it); the bootstrap and driven entries are the sources unmixed
-        parts_c["floor_mixing"] = (np.asarray(prof_r["jdotb_ni"], dtype=float)
-                                   - np.asarray(sol.jni_fn(state.time, prof_r["rho_cells"]), dtype=float))
-    parts_c["ohmic"] = prof_r["jdotb"] - sum(parts_c.values())
+        parts_c["floor_mixing"] = (np.asarray(prof["jdotb_ni"], dtype=float)
+                                   - np.asarray(sol.jni_fn(state.time, prof["rho_cells"]), dtype=float))
+    parts_c["ohmic"] = prof["jdotb"] - sum(parts_c.values())
     parts_l = dict(bootstrap=_interp(ge, jbs, lx), driven=_interp(ge, jcd, lx), correction=_interp(ge, jcorr, lx),
-                   ohmic=sig_l * rate_r * layer.fpol * layer.avg_inv_r2)
+                   ohmic=sig_l * rate_layer * layer.fpol * layer.avg_inv_r2)
     if "a_core" in p:
         parts_l["core_term"] = (np.asarray(core_in["layer"], dtype=float) if core_in is not None
                                 else np.zeros_like(lx))
@@ -1723,10 +1703,10 @@ def assemble(lag, kin, src, params, cfg, ip, state=None):
                jphi_pressure_term=jpd, rho_cmp=rho_cmp, jphi_cmp=jphi_cmp, knots=krec,
                currents_A=cur, current_sum_A=tot, ip=ipv,
                fractions={kk: v / ipv for kk, v in cur.items()},
-               v_loop=float(prof_r["v_loop_boundary"]), q_diffusion=dict(rho=prof["rho_faces"], q=prof["q"]),
+               v_loop=float(prof["v_loop_boundary"]), q_diffusion=dict(rho=prof["rho_faces"], q=prof["q"]),
                q_model=dict(rho=rho_faces_std, q=prof["q"]),
                profiles_rho=dict(rho=prof["rho_cells"] * rmap.rho_edge, jdotb=prof["jdotb"],
-                                 conductivity=prof_r["conductivity"], v_loop=prof_r["v_loop"],
+                                 conductivity=prof["conductivity"], v_loop=prof["v_loop"],
                                  **{f"jdotb_{kk}": v for kk, v in parts_c.items()}),
                li3_diffusion=float(prof["li3"]), outer_layer_current_A=float(prof["outer_layer_current"]),
                sawtooth=saw, core=core, corrections=corr_shapes, state=state, params=p,
@@ -1736,11 +1716,6 @@ def assemble(lag, kin, src, params, cfg, ip, state=None):
                p_kinetic=pk / float(p["s_press"]), pressure_factor=pressure_factor_record(p["s_press"]))
     if "physics_grid" in lag:
         out["physics_grid"] = lag["physics_grid"]
-    if edge_rec is not None:
-        out["supplied_floor_edge"] = edge_rec
-    if supplied_floor_failed is not None:
-        out["supplied_floor_records"] = dict(computed=False, reason=supplied_floor_failed,
-                                             note="the records of this supplied state are those without the floor")
     if "a_core" in p:
         # the OPTIONAL core term's record (present whenever a_core is given, 0 included)
         out["core_term"] = dict(a_core=a_core, rho_c=(core_in["rho_c"] if core_in is not None else
@@ -1764,24 +1739,15 @@ def assemble(lag, kin, src, params, cfg, ip, state=None):
     return out
 
 
-#: Numerical failures of the records of a supplied floored state (recorded; they never end a fit).
-_SUPPLIED_FLOOR_RECORD_ERRORS = (ValueError, ArithmeticError, RuntimeError, np.linalg.LinAlgError)
-#: Recorded (``supplied_floor_edge``) where a supplied floored state's records and its solve differ at the domain
-#: edge (:func:`_supplied_floor_solver`).
-SUPPLIED_FLOOR_EDGE_NOTE = ("the q floor's region (or its smooth band) of this supplied state reaches the last cell: "
-                            "the recorded loop voltage, conductivity and current parts are those of the floored "
-                            "state, while the assembled current (the outer layer's loop voltage and the last cell's "
-                            "cut-off flux) is made without the floor's resistivity, as before; a record only")
-
-
 def _supplied_floor_solver(lag, sol, jni_model, ipv, sigma, state, floor_rec, cfg):
-    """RECORD only: for a supplied state (time series) advanced with the q floor that acted at its end
+    """For a supplied state (time series) advanced with the q floor that acted at its end
     (``state.meta["core"]``: ``core_relaxation`` "q_floor" and ``rho_floor``), a copy of the assembly's solver ``sol``
     with the floor's resistivity on that region (:class:`.sawtooth.ResistiveFloor` with the options of ``cfg``) and,
     where the floor mixes, the mixing -- of the model's non-inductive current (``jni_model``) under floor_state
     "model", of the whole source under "corrected" -- as the single-slice assembly makes its profiles; None
-    otherwise.  Its profiles give the assembly's records of that state (conductivity, loop voltage, current parts and
-    fractions); nothing the solve uses."""
+    otherwise.  Its profiles are the assembly's profiles of that state: the solve (the last cell's cut-off flux and the
+    outer layer's loop voltage where the region reaches the last cell) and the records (conductivity, loop voltage,
+    current parts and fractions), as in the single slice."""
     # the region on the domain's rho: a raw floor record holds it in rho_floor, a core record (core_record) in
     # rho_floor_domain
     dom = "rho_floor_domain" in floor_rec

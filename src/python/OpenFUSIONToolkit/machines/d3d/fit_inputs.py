@@ -274,6 +274,47 @@ class MseErKfileRefused(ValueError):
     uncorrected angle, no active chord, the correction not applied); nothing is used in its place.'''
 
 
+#: The states of :func:`kfile_mse_er_check`; every state but "corrected" is refused by the k-file E_r route.
+KFILE_MSE_ER_STATES = ("corrected", "uncorrected", "partly corrected", "no active chord", "no TGAMMAUNCOR",
+                       "switch not on", "not readable")
+
+
+def kfile_mse_er_check(path):
+    '''Whether the switch-on k-file at ``path`` (a local file) carries EFIT's E_r correction as the k-file E_r route
+    takes it (:func:`_mse_kfile_mse_er`): ``{"state", "mse_usecer", "n_active", "n_corrected"}`` with ``n_corrected``
+    the active chords whose corrected angle (TGAMMA) differs from the uncorrected one (TGAMMAUNCOR) and ``state``
+    one of :data:`KFILE_MSE_ER_STATES` ("corrected": on every active chord; "uncorrected": on none; "partly
+    corrected": on some), plus ``"reason"`` for "not readable".  Reads only; the k-file is not changed.'''
+    from .device import _read_namelist
+    from .tables import MsePartialErCorrection, _mse_table
+    out = {"state": None, "mse_usecer": None, "n_active": None, "n_corrected": None}
+    try:
+        with open(path, errors="replace") as fh:
+            usecer = out["mse_usecer"] = sf.kfile_mse_usecer(fh.read())
+        nl = _read_namelist(path)
+        if "TGAMMAUNCOR" in nl:
+            try:
+                tab = _mse_table(nl, True, None, False, "efit_sgamma")
+                n_act, n_diff = tab.meta["n_active"], tab.meta["n_tgamma_differs_from_uncorrected"]
+            except MsePartialErCorrection as e:
+                n_act, n_diff = e.n_active, e.n_diff
+            out.update(n_active=int(n_act), n_corrected=int(n_diff))
+    except Exception as e:      # the check never stops a fetch: a k-file it cannot read is reported as such
+        out.update(state="not readable", reason=f"{type(e).__name__}: {e}")
+        return out
+    if usecer != 1:
+        out["state"] = "switch not on"
+    elif out["n_active"] is None:
+        out["state"] = "no TGAMMAUNCOR"
+    elif out["n_active"] == 0:
+        out["state"] = "no active chord"
+    elif out["n_corrected"] == out["n_active"]:
+        out["state"] = "corrected"
+    else:
+        out["state"] = "uncorrected" if out["n_corrected"] == 0 else "partly corrected"
+    return out
+
+
 def _mse_kfile_mse_er(run, t, src, time_tol_s, er_corrected):
     '''The MSE table of the stored k-file at ``t`` of the run's switch-on store (``/efit/<run>/kfiles_mse_er``, EFIT's
     own MSE E_r correction on): the k-file's own MSE block (``TGAMMA`` -- EFIT's corrected angle --, ``SGAMMA``,

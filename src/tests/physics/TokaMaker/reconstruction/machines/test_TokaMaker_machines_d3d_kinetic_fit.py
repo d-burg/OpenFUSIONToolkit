@@ -62,11 +62,14 @@ class KfileHost(FakeLoginHost):
     switch on in the edited snap namelist: the k-file of :func:`efit_er_kfile_text`), unless the snap namelist
     holds a line of ``rejected`` (then nothing is written, the log says so, and the command fails with code 3, as
     the composed command does); ``rm -rf`` removes the directory.  ``tgamma_sign``: the switch-on k-file's angles
-    (corrected and uncorrected) times this sign (the k-file of the mirror image of a discharge).'''
+    (corrected and uncorrected) times this sign (the k-file of the mirror image of a discharge).  ``er_by_time``:
+    {time [ms]: (TGAMMA, TGAMMAUNCOR)} of the switch-on k-file at that time instead (e.g. a k-file EFIT did not
+    correct).'''
 
-    def __init__(self, mds, rejected=None, tgamma_sign=1.0, **kw):
+    def __init__(self, mds, rejected=None, tgamma_sign=1.0, er_by_time=None, **kw):
         super().__init__(mds, **kw)
         self.rejected, self.generated, self.tgamma_sign = rejected, [], tgamma_sign
+        self.er_by_time = dict(er_by_time or {})
 
     def __call__(self, argv, timeout, stdout=None):
         import contextlib
@@ -134,6 +137,8 @@ class KfileHost(FakeLoginHost):
                     sg = self.tgamma_sign
                     er = (efit_er_kfile_text(in1) if sg == 1.0 else efit_er_kfile_text(
                         in1, tgamma=[sg * v for v in TGAMMA_ER], raw=[sg * v for v in TGAMMA_RAW]))
+                    if t0 in self.er_by_time:
+                        er = efit_er_kfile_text(in1, *self.er_by_time[t0])
                     with open(os.path.join(rdir, name), "w") as fh:
                         fh.write(er if on else kfile_text(in1, base._ins()))
                     self.generated.append(name)
@@ -1668,6 +1673,41 @@ def test_switch_on_kfiles_alone_dry_run_and_refusals(tmp_path, device):
     assert data["meta"]["status"]["kfiles_mse_er"][TREE]["status"] == "not available"
     assert data["meta"]["status"]["kfiles"][TREE]["status"] == "fetched" and _kfile_store(path, "kfiles") == off
     assert "kfiles_mse_er" not in data["efit"][TREE]
+
+
+def test_switch_on_kfile_generation_reports_the_kfiles_the_route_refuses(tmp_path, device):
+    '''Each generated switch-on k-file is checked as the k-file E_r route takes it (active chords, chords whose
+    TGAMMA differs from TGAMMAUNCOR, state): the result of fetch_mse_er_kfiles (and of fetch_kinetic with the
+    profile tree) and the switch-on store's status entry list them, with "not_taken" naming the k-files the route
+    refuses and a text saying so; the k-files are stored exactly as generated.'''
+    path = fetch(tmp_path, device, times=[2.5, T])[0]
+    flat, part = (TGAMMA_RAW, TGAMMA_RAW), ([TGAMMA_ER[0]] + TGAMMA_RAW[1:], TGAMMA_RAW)
+    fake = kinetic_host(er_by_time={2500: flat, 2510: part})
+    rep = d3d.fetch_mse_er_kfiles(5, path, sfile.conn(tmp_path), times=[2.5, T], efit_tree=TREE, execute=fake)
+    chk = rep["kfile_mse_er_check"]
+    assert chk["kfiles"] == {
+        N2500: dict(time_ms=2500, state="uncorrected", mse_usecer=1, n_active=2, n_corrected=0),
+        N2510: dict(time_ms=2510, state="partly corrected", mse_usecer=1, n_active=2, n_corrected=1)}
+    assert chk["not_taken"] == [N2500, N2510]
+    assert chk["text"].startswith(f"2 of 2 switch-on k-files do not carry EFIT's E_r correction on every active "
+                                  f"chord: {N2500} (uncorrected, corrected on 0 of 2 active chords), {N2510} (partly "
+                                  "corrected, corrected on 1 of 2 active chords)")
+    assert "stored as generated" in chk["text"] and "mse_er_source='efit_kfile' refuses them" in chk["text"]
+    data = d3d.read_shot_file(path)
+    assert data["meta"]["status"]["kfiles_mse_er"][TREE]["er_correction_check"] == chk
+    held = data["efit"][TREE]["kfiles_mse_er"]
+    for name, (tg, raw) in ((N2500, flat), (N2510, part)):
+        ms = int(name.split(".")[1])
+        want = efit_er_kfile_text(base._in1(ITIME=[float(ms)], ISHOT=[5.0]), tg, raw)
+        assert str(held[name]["data"]) == want
+    # every k-file corrected: nothing listed; fetch_kinetic's generation of the switch-on store reports the same
+    p2, rep2 = fetch(tmp_path, device, name="p.h5", profile_tree="PROF")
+    chk2 = rep2["kfile_mse_er_check"]
+    assert chk2["not_taken"] == [] and chk2["kfiles"][N2510]["state"] == "corrected"
+    assert chk2["text"] == ("all 1 switch-on k-files carry EFIT's E_r correction on every active chord (TGAMMA "
+                            "differs from TGAMMAUNCOR)")
+    assert d3d.read_shot_file(p2)["meta"]["status"]["kfiles_mse_er"][TREE]["er_correction_check"] == chk2
+    assert "kfile_mse_er_check" not in rep2.get("kfile_generation", {})
 
 
 # ------------------------------------------------------------------------------------------------ E_r source of the MSE

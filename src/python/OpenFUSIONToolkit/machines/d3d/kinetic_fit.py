@@ -905,7 +905,8 @@ def fetch_kinetic(discharge, path, connection, *, times=None, beam_tree=None, ef
     @result The report of :func:`.fetch.fetch_discharge` with ``"kfile_route"`` (``"supplied"``, ``"generated"``,
     ``"in file"``) and, when generating, ``"kfile_generation"`` (the commands and the k-files stored); with
     ``profile_tree`` also ``"kfile_mse_er_route"`` (``"generated"``, ``"in file"``, ``"not generated"``) and, when
-    generating them, ``"kfile_mse_er_generation"``; ``"beam_description_route"`` (``"made"``, ``"present"``, ``"not
+    generating them, ``"kfile_mse_er_generation"`` and ``"kfile_mse_er_check"`` (as :func:`fetch_mse_er_kfiles`);
+    ``"beam_description_route"`` (``"made"``, ``"present"``, ``"not
     covering"``, ``"not made"``), ``items["beam_description"]`` and, when making it, ``"beam_description"`` (the
     commands, the trim window, the run's directory)
     '''
@@ -1085,24 +1086,51 @@ def _generate_kfiles(discharge, path, connection, kw, report, item, usecer, gen_
                 "kfiles=[<path of a k-file of this run on the login host>], or fetch again with "
                 "generate_kfile=False and state ip_sigma / e_coil_sigma in the fit",
                 step=e.step, returncode=e.returncode) from None
+        checked = {}
         for ms, plan in zip(gen_ms, plans["copies"]):
             local = run_fetch(plan, execute)
             try:
                 stored[ms] = sf.add_kfile(path, discharge, local, source=tree, origin=plan.spec[0][1], request=req,
                                           item=item)
+                if item == "kfiles_mse_er":
+                    from .fit_inputs import kfile_mse_er_check
+                    checked[posixpath.basename(stored[ms])] = dict(time_ms=int(ms), **kfile_mse_er_check(local))
             finally:
                 os.remove(local)
         run_fetch(plans["cleanup"], execute)
     finally:
         if os.path.isdir(local_dir) and not os.listdir(local_dir):
             os.rmdir(local_dir)
+    check = _kfile_mse_er_check_report(checked) if item == "kfiles_mse_er" else None
     with sf.writing(path, discharge) as h5:
         sf.set_status(h5, item, tree, status="fetched", reason="", request=req, missing_optional=[],
-                      route="generated")
+                      route="generated", **({"er_correction_check": check} if check is not None else {}))
         sf.update_request(h5, req, outcome="done", finished_utc=sf._now())
+    if check is not None:
+        report["kfile_mse_er_check"] = check
     gen["stored"] = {str(ms): p for ms, p in stored.items()}
     report["items"][item] = {"source": tree, "status": "fetched", "generated": sorted(
         posixpath.basename(p) for p in stored.values()), "in_file": len(_held_kfiles(path, discharge, tree, item))}
+
+
+def _kfile_mse_er_check_report(checked):
+    '''The check of the generated switch-on k-files (``checked``: name -> :func:`.fit_inputs.kfile_mse_er_check` with
+    ``time_ms``), as the generation reports it (``"kfile_mse_er_check"``) and stores it in the switch-on store's status
+    entry (``er_correction_check``): ``{"kfiles", "not_taken", "text"}``.  ``not_taken``: the k-files the k-file E_r
+    route refuses (any state but "corrected").  The k-files are stored as generated either way.'''
+    bad = sorted(k for k, c in checked.items() if c["state"] != "corrected")
+    if not bad:
+        text = (f"all {len(checked)} switch-on k-files carry EFIT's E_r correction on every active chord (TGAMMA "
+                "differs from TGAMMAUNCOR)")
+    else:
+        parts = [f"{k} ({checked[k]['state']}"
+                 + (f", corrected on {checked[k]['n_corrected']} of {checked[k]['n_active']} active chords"
+                    if checked[k]["n_active"] is not None else "") + ")" for k in bad]
+        text = (f"{len(bad)} of {len(checked)} switch-on k-files do not carry EFIT's E_r correction on every active "
+                f"chord: {', '.join(parts)}. They are stored as generated (nothing dropped or changed), and "
+                "mse_er_source='efit_kfile' refuses them in the fit (that route takes EFIT's correction only when it "
+                "is applied on every active chord)")
+    return {"kfiles": {k: checked[k] for k in sorted(checked)}, "not_taken": bad, "text": text}
 
 
 def _record_snap_terminator(path, discharge, req, gen, out, record=True):
@@ -1166,7 +1194,10 @@ def fetch_mse_er_kfiles(discharge, path, connection, *, times, efit_tree=None, e
     @param execute As :func:`.fetch.fetch_discharge`
     @result ``{"discharge", "path", "efit_tree", "times_ms", "kfile_mse_er_route"`` (``"generated"``, ``"would
     generate"``, ``"in file"``), ``"commands"``, ``"items"`` (``"kfiles_mse_er"``) and, when generating,
-    ``"tree_check"`` and ``"kfile_mse_er_generation"`` (the commands and the k-files stored)``}``
+    ``"tree_check"``, ``"kfile_mse_er_generation"`` (the commands and the k-files stored) and
+    ``"kfile_mse_er_check"`` (each stored k-file checked as the k-file E_r route takes it: active chords, chords
+    corrected, state; ``"not_taken"`` lists the k-files that route refuses, which are stored as generated all the
+    same; also in the switch-on store's status entry as ``er_correction_check``)``}``
     '''
     from .fetch import Connection
     discharge = int(discharge)

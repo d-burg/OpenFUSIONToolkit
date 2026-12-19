@@ -2522,14 +2522,17 @@ def _mse_er_source_record(er_source, er_from, ki, tree):
 
 def _kfile_er_refusal(exc, profile_source):
     """The message of a slice refused on the k-file E_r route (``mse_er_source="efit_kfile"``): the reader's reason,
-    the fetch that generates the switch-on k-files and the explicit alternative; nothing is used in its place."""
+    the fetch that generates the switch-on k-files (once: not again when the reason names it) and the explicit
+    alternative; nothing is used in its place."""
     alt = ("or fit with mse_er_source='ida_lite' (the IDA-lite file's E_r, an explicit option)"
            if profile_source == "ida_lite" else
            "or use the IDA-lite profiles with mse_er_source='ida_lite' (the IDA-lite file's E_r, an explicit option; "
            "not taken with the profile fits)")
+    fetch = ("" if "fetch_mse_er_kfiles" in str(exc) else       # the reader's reason names it already
+             "generate the switch-on k-files with fetch_mse_er_kfiles(<discharge>, <discharge file>, <connection>, "
+             "times=[...]), ")
     return (f"mse_er_source='efit_kfile' takes EFIT's own E_r-corrected MSE from the switch-on k-file at the slice, "
-            f"and it cannot be taken: {exc} -- generate the switch-on k-files with fetch_mse_er_kfiles(<discharge>, "
-            f"<discharge file>, <connection>, times=[...]), {alt}; nothing is used in its place")
+            f"and it cannot be taken: {exc} -- {fetch}{alt}; nothing is used in its place")
 
 
 def _model_options_arg(model_options, floor_edge):

@@ -1858,6 +1858,7 @@ def test_kfile_er_route_refused_without_its_kfile(tmp_path, device, fake_fit, mo
     assert m.startswith("mse_er_source='efit_kfile' takes EFIT's own E_r-corrected MSE from the switch-on k-file")
     assert "no k-file of EFIT run 'MYEFIT' with EFIT's MSE E_r switch on (MSE_USECER = 1) at t = 2.51 s" in m
     assert "fetch_mse_er_kfiles(<discharge>, <discharge file>, <connection>, times=[...])" in m
+    assert m.count("fetch_mse_er_kfiles") == 1                         # named once
     assert "or fit with mse_er_source='ida_lite' (the IDA-lite file's E_r, an explicit option)" in m
     assert m.endswith("nothing is used in its place")
     out = tmp_path / "r"
@@ -1872,8 +1873,9 @@ def test_kfile_er_route_refused_without_its_kfile(tmp_path, device, fake_fit, mo
     flat.write_text(efit_er_kfile_text(base._in1(ITIME=[2510.0], ISHOT=[5.0]), tgamma=TGAMMA_RAW))
     d3d.add_kfile(path, 5, str(flat), source=TREE, item="kfiles_mse_er")
     with pytest.raises(d3d.KineticInputMissing, match="correction was not applied .*fetch_mse_er_kfiles.*"
-                                                      "mse_er_source='ida_lite'"):
+                                                      "mse_er_source='ida_lite'") as ex:
         d3d.fit_kinetic_slice(path, T, mse_er_source="efit_kfile", **ins)
+    assert str(ex.value).count("fetch_mse_er_kfiles") == 1
     # the profile fits: the IDA-lite E_r is named as not taken there
     bare = str(tmp_path / "b.h5")                                  # profile fits, the bit rules' k-file only
     d3d.fetch_discharge(5, bare, sfile.conn(tmp_path), efit_tree=TREE, device=device, mse=True, equilibrium=True,

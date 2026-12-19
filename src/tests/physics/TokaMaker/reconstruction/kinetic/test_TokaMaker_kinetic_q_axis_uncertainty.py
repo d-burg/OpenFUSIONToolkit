@@ -25,9 +25,11 @@ Checked:
     is the same apart from its ``q_axis_uncertainty`` entry;
 (c) a fit with no final Jacobian (no free parameter) states so (``computed`` False and the reason);
 (d) the uncertainty: q0_sigma = sqrt(g^T C g) with the returned covariance, the prior-only sigma over the parameters
-    with a prior row (the one without is named and its posterior part stated), their ratio, the variance shares
-    (summing to 1) and the dominant parameter; the same for q_min; parameters without a derivative or with a
-    non-finite covariance row are left out and named.
+    with a prior row (the one without is named and its part of the posterior variance stated, consistent with the
+    shares), no ratio of the two, the variance shares (summing to 1), each parameter's marginal variance and the
+    dominant parameter (the largest positive share); the same for q_min; parameters without a derivative or with a
+    non-finite covariance row are left out and named; a parameter on a bound without the active-set handling is
+    named.
 """
 from types import SimpleNamespace
 
@@ -220,14 +222,17 @@ def test_sigma_from_the_posterior_and_from_the_priors(monkeypatch):
         var = gg @ C @ gg
         assert q[f"{pre}_sigma"] == pytest.approx(np.sqrt(var), rel=1e-12)
         assert q[f"{pre}_sigma_prior"] == pytest.approx(abs(gg[0]) * SPEC["prior"][1], rel=1e-12)
-        assert q[f"{pre}_sigma_ratio"] == pytest.approx(q[f"{pre}_sigma"] / q[f"{pre}_sigma_prior"], rel=1e-12)
+        assert f"{pre}_sigma_ratio" not in q
         sh = q[f"{pre}_variance_share"]
         assert set(sh) == {"s_bs", "ip_rel"} and sum(sh.values()) == pytest.approx(1.0, rel=1e-12)
         assert sh["s_bs"] == pytest.approx(gg[0] * (C @ gg)[0] / var, rel=1e-12)
-        assert q[f"{pre}_dominant_parameter"] == max(sh, key=lambda k: abs(sh[k]))
+        assert q[f"{pre}_dominant_parameter"] == max((k for k in sh if sh[k] > 0), key=lambda k: sh[k])
         d = q[f"{pre}_sigma_detail"]
         assert d["prior_excluded"] == ["ip_rel"] and d["left_out"] == {}
-        assert d["variance_no_prior_part"] == pytest.approx(gg[1] ** 2 * C[1, 1], rel=1e-12)
+        assert d["variance_no_prior_part"] == pytest.approx(sh["ip_rel"] * var, rel=1e-12)
+        assert d["variance_marginal"] == pytest.approx(dict(s_bs=gg[0] ** 2 * C[0, 0], ip_rel=gg[1] ** 2 * C[1, 1]),
+                                                       rel=1e-12)
+    assert "on_bound_unhandled" not in q
     assert q["prior_sigma"] == [SPEC["prior"][1], None]
     assert q["sigma_rule"] == FIT.Q_AXIS_SIGMA_RULE
     assert "WITHIN THE CHOSEN MODEL" in FIT.Q_AXIS_SIGMA_RULE and "does not include" in FIT.Q_AXIS_SIGMA_RULE
@@ -241,3 +246,59 @@ def test_linear_sigma_leaves_out_and_names_what_it_cannot_use():
     assert set(out["left_out"]) == {"b", "c"} and out["variance_share"] == {"a": 1.0}
     none = FIT._linear_sigma(names, [None, None, None], cov, [0.5, 1.0, 1.0])
     assert none["sigma"] is None and none["reason"]
+
+
+def test_linear_sigma_under_anticorrelation_names_a_positive_contributor_and_consistent_parts():
+    """Anticorrelated parameters: the signed shares leave [0, 1] (one negative: its covariance with the others reduces
+    the variance).  The dominant parameter is the largest positive share, never the negative one; each parameter's
+    marginal variance g_j^2 C_jj is stated beside its share; the part of the parameters without a prior row is the sum
+    of their shares times the variance (cross terms included), so it is never larger than what the shares give."""
+    names = ["a", "b", "c"]
+    C = np.array([[2.0, 1.9, -1.5], [1.9, 2.0, -1.5], [-1.5, -1.5, 1.2]])
+    g = [0.7, 0.7, 1.0]
+    assert np.all(np.linalg.eigvalsh(C) > 0)
+    out = FIT._linear_sigma(names, g, C, [1.0, 1.0, None])
+    gv = np.asarray(g)
+    var = gv @ C @ gv
+    sh = out["variance_share"]
+    assert out["variance"] == pytest.approx(var, rel=1e-12) and sum(sh.values()) == pytest.approx(1.0, rel=1e-12)
+    assert sh["c"] < 0 < sh["a"] and sh["a"] > 1.0 and abs(sh["c"]) > abs(sh["a"])
+    assert out["dominant_parameter"] in ("a", "b") and sh[out["dominant_parameter"]] == max(sh.values())
+    assert out["variance_marginal"] == pytest.approx(dict(a=0.98, b=0.98, c=1.2), rel=1e-12)
+    assert out["prior_excluded"] == ["c"] and out["variance_no_prior_part"] == pytest.approx(sh["c"] * var, rel=1e-12)
+    assert "sigma_ratio" not in out
+    # no positive share (zero derivatives): no dominant parameter
+    assert FIT._linear_sigma(names, [0.0, 0.0, 0.0], C, [1.0, 1.0, None])["dominant_parameter"] is None
+
+
+def test_a_parameter_on_a_bound_without_the_active_set_handling_is_named(monkeypatch):
+    """Under ``bound_handling="none"`` a parameter on its bound keeps its unconstrained covariance in q0_sigma: the
+    record names it (``on_bound_unhandled``); under ``"active_set"`` (its row pinned and left out) and off the bounds it
+    names none."""
+    fm = FakeFM()
+    _install(monkeypatch, fm)
+    names = ["s_bs", "ip_rel"]
+    J = np.eye(2)
+    center = dict(theta=np.zeros(2))
+    q = FIT.q_axis_uncertainty_record(names, J, None, None, None, None)
+    assert q["computed"] is False and "on_bound_unhandled" not in q
+    rec = _fit(fm).record["q_axis_uncertainty"]
+    assert "on_bound_unhandled" not in rec
+    called = {}
+    base = FIT.q_axis_uncertainty_record
+
+    def spy(*a, **k):
+        called.update(bound_handling=k.get("bound_handling"), on_bound=list(k.get("on_bound")))
+        return base(*a, **k)
+
+    monkeypatch.setattr(FIT, "q_axis_uncertainty_record", spy)
+    _fit(fm)
+    assert called["bound_handling"] == "none" and called["on_bound"] == []
+    out = base(names, J, center, {0: dict(step=0.1, q0=1.1, q_min=1.0), 1: dict(step=0.1, q0=1.0, q_min=1.0)},
+               dict(q0=1.0, q_min=1.0), None, cov=np.eye(2), prior_sigma=[0.5, None], bound_handling="none",
+               on_bound=["s_bs"])
+    assert out["on_bound_unhandled"] == ["s_bs"]
+    out = base(names, J, center, {0: dict(step=0.1, q0=1.1, q_min=1.0), 1: dict(step=0.1, q0=1.0, q_min=1.0)},
+               dict(q0=1.0, q_min=1.0), None, cov=np.eye(2), prior_sigma=[0.5, None], bound_handling="active_set",
+               on_bound=["s_bs"])
+    assert "on_bound_unhandled" not in out

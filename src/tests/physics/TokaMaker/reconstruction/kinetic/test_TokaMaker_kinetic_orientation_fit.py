@@ -218,9 +218,9 @@ def child(out, sip, sbt):
 
 
 #: Entries of the axis-q record of the final Jacobian (``record["q_axis_uncertainty"]``) compared across the signs.
-_QAU_KEYS = ("computed", "q0", "q_min", "dq0_dtheta", "dq_min_dtheta", "q0_sigma", "q0_sigma_prior", "q0_sigma_ratio",
-             "q0_variance_share", "q0_dominant_parameter", "q_min_sigma", "q_min_sigma_prior", "q_min_sigma_ratio",
-             "r_axis_m", "groups", "columns")
+_QAU_KEYS = ("computed", "q0", "q_min", "dq0_dtheta", "dq_min_dtheta", "q0_sigma", "q0_sigma_prior",
+             "q0_variance_share", "q0_dominant_parameter", "q_min_sigma", "q_min_sigma_prior", "r_axis_m", "groups",
+             "columns")
 
 
 def _qau(q):

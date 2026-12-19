@@ -93,7 +93,9 @@ present.  With the q floor decided on the corrected state (``floor_state = "corr
 choice and of s_meas comes instead from the assembly of the model on the starting geometry, before any solve, with the
 q floor not applied (:data:`.current_model.START_RULE_ASSEMBLY`), and the first center is built once, with the term and
 the floor together (:data:`RAMP_MEASURE_START_RULE`; under "auto" for a rising measured current only): the floor is
-never evaluated on a ramp-free first state of a slice whose term is on.
+never evaluated on a ramp-free first state of a slice whose term is on.  A time series' first-slice fit
+(:func:`series_first_slice_ramp`) makes the "auto" choice the same way, on the starting geometry, for either floor
+state, and refuses a "held" choice there, before any solve of the fit (:data:`SERIES_FIRST_SLICE_RAMP_RULE`).
 With ``CurrentModelSettings.floor_during_ramp = "off"`` (an option; default "apply") the choice and s_meas are made the
 same way, on the same starting-geometry assembly (before the term is on), and when the choice is on the floor is not
 applied in any later assembly of the fit -- the first center, every evaluation and Jacobian column, the refits of the
@@ -307,6 +309,8 @@ above, bit for bit).  ``"active_set"`` is an OPTION that CHANGES THE STOPPING CR
 @ingroup doxy_oft_python
 '''
 
+import contextlib
+import contextvars
 import copy
 import time
 import warnings
@@ -371,6 +375,15 @@ RAMP_MEASURE_START_RULE = (
     "it; no term, and the q floor not applied: current_model.START_RULE_ASSEMBLY); the 'auto' choice is made from the "
     "same s_meas; the first center is then built once, with the term (when on) and the floor together.  'held': "
     "s_ramp = s_meas")
+#: How a time series' first-slice fit makes the "auto" choice (:func:`series_first_slice_ramp`; recorded with the rule
+#: in place of RAMP_MEASURE_RULE when the series made the first center build that way).
+SERIES_FIRST_SLICE_RAMP_RULE = (
+    "a time series' first-slice fit under ramp_rule 'auto' with a measured rising current: s_meas = (d|Ip|/dt) / I_ind "
+    "with I_ind the ohmic + correction current of the model's assembly on the STARTING geometry (the first pass of the "
+    "first center, before any solve of it; no term, the q floor not applied: current_model.START_RULE_ASSEMBLY), for "
+    "either floor state; the choice is made once from it.  'held' refuses the series there, before any solve of the "
+    "fit (the series does not carry the term); 'off' is the 'off' fit.  The measure on the fitted state is a record "
+    "of the series only")
 #: The "auto" rule (recorded with the choice).
 RAMP_AUTO_RULE = (
     "s_meas is formed by RAMP_MEASURE_RULE at the first center, from the state already solved (no solve of its own); "
@@ -749,17 +762,39 @@ def ramp_auto_choice(measure, assembly):
     return "off", f"{why} (s_meas {s_meas:.6g}/s, threshold {RAMP_AUTO_MIN_RATE:g}/s)", dip, i_ind, s_meas
 
 
+#: The refusal of a time series' first-slice fit whose "auto" choice is "held" (:func:`series_first_slice_ramp`):
+#: None outside such a fit.
+_SERIES_FIRST_SLICE_RAMP = contextvars.ContextVar("kinetic_series_first_slice_ramp", default=None)
+
+
+@contextlib.contextmanager
+def series_first_slice_ramp(refuse):
+    """Run a time series' first-slice fit (:mod:`.series`) under :data:`SERIES_FIRST_SLICE_RAMP_RULE`: with ramp_rule
+    "auto" and a measured rising current the choice is made on the starting geometry's start-rule assembly for either
+    floor state (:class:`_RampAtStart`), and a "held" choice calls ``refuse(record)`` there, before any solve of the
+    fit (``record`` the choice's record: choice, s_meas, reason, d|Ip|/dt, I_ind); ``refuse`` must raise.  Nothing
+    else of the fit changes."""
+    token = _SERIES_FIRST_SLICE_RAMP.set(refuse)
+    try:
+        yield
+    finally:
+        _SERIES_FIRST_SLICE_RAMP.reset(token)
+
+
 class _RampAtStart:
     """The ramp-up choice on the starting geometry (:data:`RAMP_MEASURE_START_RULE`): a start rule of
     :func:`.current_model.consistent_solve`, called with the assembly of the first center's first pass (no solve).
     It forms I_ind and s_meas, makes the "auto" choice, and with the term on returns the parameters with
-    ``s_ramp = s_meas`` (``base`` updated as the first-center path does).  Attributes after the call: ``called``,
-    ``auto`` (the "auto" record, or None for "held"), ``on``, ``dip``, ``i_ind``, ``s_meas``, ``params``."""
+    ``s_ramp = s_meas`` (``base`` updated as the first-center path does).  In a time series' first-slice fit
+    (:func:`series_first_slice_ramp`) a "held" choice is refused there instead.  Attributes after the call:
+    ``called``, ``auto`` (the "auto" record, or None for "held"), ``on``, ``dip``, ``i_ind``, ``s_meas``,
+    ``params``."""
 
     def __init__(self, rule, measure, base, to_params):
         self.rule, self.measure, self.base, self.to_params = rule, measure, base, to_params
         self.called = self.on = False
         self.auto = self.dip = self.i_ind = self.s_meas = self.params = None
+        self.refuse = _SERIES_FIRST_SLICE_RAMP.get()
 
     def __call__(self, assembly):
         self.called = True
@@ -767,6 +802,9 @@ class _RampAtStart:
             choice, why, dip, i_ind, s_a = ramp_auto_choice(self.measure, assembly)
             self.auto = dict(choice=choice, s_meas=s_a, reason=why, dip_dt_A_per_s=dip, i_ind_A=i_ind)
             self.dip, self.i_ind, self.s_meas = dip, i_ind, s_a
+            if choice == "held" and self.refuse is not None:
+                self.refuse(dict(self.auto, source="starting geometry (no solve)"))
+                raise RuntimeError("the series' first-slice ramp refusal did not raise")
             if choice != "held":
                 return None
         else:
@@ -787,11 +825,14 @@ class _RampAtStart:
 
 def _ramp_start_engages(model, settings, base):
     """Whether the first center's ramp-up choice is made on the starting geometry (:data:`RAMP_MEASURE_START_RULE`):
-    the q floor decided on the corrected state, no rate carried by the starting parameters, and a term that can be on
-    ("held", or "auto" with a measured rising current: a falling or flat one makes "off" whatever I_ind is)."""
+    the q floor decided on the corrected state, or a time series' first-slice fit (:func:`series_first_slice_ramp`,
+    any floor state), no rate carried by the starting parameters, and a term that can be on ("held", or "auto" with
+    a measured rising current: a falling or flat one makes "off" whatever I_ind is)."""
     cfg = getattr(model, "cfg", None)
-    if cfg is None or getattr(cfg, "core_relaxation", None) != "q_floor" \
-            or getattr(cfg, "floor_state", "model") != "corrected":
+    if cfg is None:
+        return False
+    if _SERIES_FIRST_SLICE_RAMP.get() is None and (getattr(cfg, "core_relaxation", None) != "q_floor"
+                                                   or getattr(cfg, "floor_state", "model") != "corrected"):
         return False
     if base.get("ramp_s_meas") is not None:
         return False
@@ -806,7 +847,9 @@ def _ramp_start_record(settings, rs, center):
     """The ramp block of a first center built by :data:`RAMP_MEASURE_START_RULE` (``rs`` the called
     :class:`_RampAtStart`; ``center`` the first center, or None when it failed)."""
     meas = settings.ramp_measure
-    rec = dict(rule=settings.ramp_rule, measure_rule=RAMP_MEASURE_START_RULE, source="starting geometry (no solve)")
+    rec = dict(rule=settings.ramp_rule, measure_rule=(RAMP_MEASURE_START_RULE if rs.refuse is None else
+                                                      SERIES_FIRST_SLICE_RAMP_RULE),
+               source="starting geometry (no solve)")
     if rs.auto is not None:
         rec.update(rs.auto, threshold=RAMP_AUTO_MIN_RATE, auto_rule=RAMP_AUTO_RULE)
     if isinstance(meas, dict):

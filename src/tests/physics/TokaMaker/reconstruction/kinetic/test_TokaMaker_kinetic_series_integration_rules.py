@@ -13,7 +13,11 @@ mocked fits and series of the fit-unit and series-driver tests).  Checked:
   applied (the fit is the "off" fit, with the same solves, parameters and settings record) and its record says so;
 * the current model's supplied-state path refuses parameters that carry ``s_ramp``;
 * a first-slice fit whose ramp-up rule chose "held" refuses the series; every later slice records that the rule is
-  not applied.
+  not applied;
+* under "auto" with a measured rising current the first slice's choice is made on its assembled, unfitted state (the
+  starting geometry, either floor state) and a "held" choice refuses the series there, before any solve, also where
+  the solved first center would have chosen "off"; an "off" choice there gives the fit without the series' rule, bit
+  for bit; the series records the same measure on the fitted state (a record only).
 """
 from types import SimpleNamespace
 
@@ -22,9 +26,12 @@ import pytest
 
 import test_TokaMaker_kinetic_current_model_corrections as CC
 import test_TokaMaker_kinetic_fit_unit as FU
+import test_TokaMaker_kinetic_ramp_auto as RA
+import test_TokaMaker_kinetic_ramp_start_geometry as RSG
 import test_TokaMaker_kinetic_series_driver as SD
 from OpenFUSIONToolkit.TokaMaker.kinetic import current_model as CM
 from OpenFUSIONToolkit.TokaMaker.kinetic import fit as FIT
+from OpenFUSIONToolkit.TokaMaker.kinetic import orientation as OR
 from OpenFUSIONToolkit.TokaMaker.kinetic import series as SE
 
 # the mocked single-slice fits of the fit-unit tests run under that module's scalar specification of s_bs
@@ -254,3 +261,95 @@ def test_first_slice_held_refusal_carries_the_series_record_up_to_the_refusal(mo
     assert s0["status"] == SE.REFUSED_FIRST_SLICE_RAMP_HELD and s0["reason"] == str(e.value)
     assert s0["fit"]["status"] == "converged" and s0["fit"]["ramp"] == ramp and s0["fit"]["n_solves"] == 5
     assert s0["fit"]["free"] == [f"a_corr_{k}" for k in range(3)] and s0["fit"]["params"]["s_ramp"] == 1.2
+
+
+# ============================================================== the first slice's "auto" choice before its fit
+#: The floor states of the start-choice tests: the default model-state floor and the corrected-state candidate.
+FLOOR_STATES = dict(model={}, corrected=RSG.CORR)
+
+
+def _ramp_series(monkeypatch, floor, rate):
+    """A two-slice series whose first slice runs the mocked single-slice fit of the ramp tests
+    (``test_TokaMaker_kinetic_ramp_start_geometry._install``: on the starting geometry the inductive current is
+    ``RSG.I_START``, half that of every solved state, so s_meas there is twice the solved one) under ramp_rule "auto"
+    with a measured rising current of ``rate`` times the solved state's s_meas."""
+    log = RSG._install(monkeypatch)
+    kin, src = FU._kin()
+    cfg = CM.CurrentModelSettings(r0=1.0, **FLOOR_STATES[floor])
+    fm = FU.FakeFM()
+    fm.case_id = "toy"
+    fm.solver_record = lambda: {}
+    fm.orientation = OR.Orientation.from_values(1.0, 3.0, source="test")
+    fm.F0 = 3.0
+    fm.reconfigure = lambda *a, **k: None
+    slices = SD._slices([0.0, 0.02], [SD.IP0, SD.IP0])
+    slices[0].kinetics, slices[0].sources, slices[0].measurements = kin, src, fm.ms
+    s = SE.SeriesSettings(initial="mse_fit", steady_state_check=False,
+                          initial_fit=FIT.FitSettings(free=("a_corr", "s_press"), anchor_follow=False,
+                                                      ramp_rule="auto", ramp_measure=RA._meas(rate)))
+    return fm, slices, cfg, s, log
+
+
+@pytest.mark.parametrize("floor", list(FLOOR_STATES))
+@pytest.mark.parametrize("rate", [0.8, 0.2])
+def test_first_slice_auto_held_on_the_unfitted_state_refuses_before_any_solve(monkeypatch, floor, rate):
+    """s_meas on the assembled, unfitted state (the starting geometry) above the threshold refuses the series before
+    any solve of the first-slice fit, under either floor state; at rate 0.2 the solved first center would give 0.2,
+    below the threshold ("off"), while the unfitted state gives 0.4: the unfitted state decides.  The series record up
+    to the refusal carries the choice."""
+    fm, slices, cfg, s, log = _ramp_series(monkeypatch, floor, rate)
+    with pytest.raises(NotImplementedError, match="first-slice ramp release") as e:
+        SE.run_series(fm, slices, cfg, s)
+    assert fm.n_solves == 0 and log == []
+    rec = e.value.series_record
+    assert rec["status"] == SE.REFUSED_FIRST_SLICE_RAMP_HELD and rec["n_solves"] == 0
+    s0 = rec["slices"][0]
+    assert s0["status"] == SE.REFUSED_FIRST_SLICE_RAMP_HELD and s0["n_solves"] == 0 and s0["fit_status"] is None
+    at = rec["first_slice_ramp"]["at_start"]
+    assert at["choice"] == "held" and at["source"] == "starting geometry (no solve)"
+    assert at["s_meas"] == pytest.approx(rate * RA.I_IND / RSG.I_START, rel=1e-12)
+    assert rec["first_slice_ramp"]["after_fit"] is None
+
+
+def test_first_slice_auto_off_on_the_unfitted_state_is_the_fit_without_the_rule(monkeypatch):
+    """Model-state floor, rate 0.1 (s_meas 0.2 on the unfitted state, "off"): under the series' rule the first center's
+    start-rule assembly makes the choice (no solve) and the fit is, bit for bit, the fit that decides on the solved
+    first center (also "off"); its ramp block says where the choice was made."""
+    log = RSG._install(monkeypatch)
+    kin, src = FU._kin()
+    cfg = CM.CurrentModelSettings(r0=1.0)
+    st = FU._fs(free=FU.SAW_FREE, ramp_rule="auto", ramp_measure=RA._meas(0.1))
+    fm0 = FU.FakeFM()
+    plain = FIT.reconstruct(fm0, kin, src, cfg, st, params0=dict(s_bs=0.5))
+    n_plain = len(log)
+    assert not any(row[3] for row in log)
+
+    def refuse(rec):
+        raise AssertionError(f"refused: {rec}")
+
+    fm1 = FU.FakeFM()
+    with FIT.series_first_slice_ramp(refuse):
+        out = FIT.reconstruct(fm1, kin, src, cfg, st, params0=dict(s_bs=0.5))
+    rows = log[n_plain:]
+    assert rows[0][0] == "fit:center0" and rows[0][3] is True and rows[0][4] is None
+    assert [r[:3] for r in rows] == [r[:3] for r in log[:n_plain]]
+    np.testing.assert_array_equal(out.theta, plain.theta)
+    assert out.params == plain.params and out.status == plain.status and fm1.n_solves == fm0.n_solves
+    r = out.record["ramp"]
+    assert r["choice"] == "off" and r["source"] == "starting geometry (no solve)"
+    assert r["measure_rule"] == FIT.SERIES_FIRST_SLICE_RAMP_RULE
+    assert r["s_meas"] == pytest.approx(0.1 * RA.I_IND / RSG.I_START, rel=1e-12)
+    assert plain.record["ramp"]["choice"] == "off" and plain.record["ramp"]["s_meas"] == pytest.approx(0.1)
+
+
+def test_first_slice_ramp_record_states_the_measure_on_the_fitted_state():
+    """The series' record of the first slice's choice: the fit's own (on the unfitted state) and the same measure on
+    the fitted state (the returned center's assembly), a record only, with whether they classify differently."""
+    ramp = dict(rule="auto", choice="off", s_meas=0.2, reason="rate at or below the threshold", source=
+                "starting geometry (no solve)", dip_dt_A_per_s=0.4 * RA.I_IND, i_ind_A=2.0 * RA.I_IND)
+    fr = SimpleNamespace(record=dict(ramp=ramp, center=dict(res=SimpleNamespace(assembly=RA._asm()))))
+    rec = SE._first_slice_ramp_record(FIT.FitSettings(ramp_measure=RA._meas(0.4)), fr)
+    assert rec["rule"] == SE.RAMP_FIRST_SLICE_START_RULE
+    assert rec["at_start"]["choice"] == "off" and rec["at_start"]["made_on"] == "starting geometry (no solve)"
+    assert rec["after_fit"]["choice"] == "held" and rec["after_fit"]["s_meas"] == pytest.approx(0.4, rel=1e-12)
+    assert rec["classification_differs"] is True

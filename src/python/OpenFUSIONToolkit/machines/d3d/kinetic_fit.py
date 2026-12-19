@@ -3136,10 +3136,12 @@ def fit_kinetic_series(discharge_file, times=None, *, mesh, export_mesh=None, be
     ``settings_in["fit_role"]``, its q profile, ``stats``, the export and the p-file).  The g-files follow the slice's
     consistency (``write_gfile="converged"``: only a consistent slice; ``"always"``: also ``fit.<status>.geqdsk`` of
     the fit mesh for any other slice that has a solve).  ``series_record.json`` in ``out_dir`` holds the series record.
-    A first slice whose ramp-up rule chooses "held" is refused after its fit (NotImplementedError,
-    :data:`OpenFUSIONToolkit.TokaMaker.kinetic.series.RAMP_FIRST_SLICE_REFUSAL`): the series record is written first,
-    with status ``"refused_first_slice_ramp_held"``, the first-slice fit's own record, the first slice's files that
-    exist (``slices[0]["files"]``, sha256) and the refusal (``refusal``).
+    A first slice whose ramp-up rule chooses "held" is refused (NotImplementedError,
+    :data:`OpenFUSIONToolkit.TokaMaker.kinetic.series.RAMP_FIRST_SLICE_REFUSAL`; under "auto" before its fit, on its
+    assembled, unfitted state, :data:`OpenFUSIONToolkit.TokaMaker.kinetic.series.RAMP_FIRST_SLICE_START_RULE`): the
+    series record is written first, with status ``"refused_first_slice_ramp_held"``, the first-slice fit's own record
+    where the fit ran, the first slice's files that exist (``slices[0]["files"]``, sha256) and the refusal
+    (``refusal``).
 
     @param discharge_file The discharge file, or a :class:`KineticCase` (its file and beam description, as
     :func:`fit_kinetic_slice`; ``out_dir`` then defaults to ``series_t<ms first>_t<ms last>`` in the case directory)
@@ -3383,8 +3385,9 @@ def _run_series(discharge_file, case, times, input_times, root, keep, K, fe_rec,
         part = getattr(exc, "series_record", None)
         if not isinstance(part, dict):
             raise
-        # a refusal after the first-slice fit (its ramp-up rule chose "held"): the series record is written with the
-        # first-slice fit's own record, the files of the first slice that exist, and the refusal; then it is raised
+        # a refusal of the first slice (its ramp-up rule chose "held"; under "auto" before its fit): the series record
+        # is written with what the series recorded up to it, the files of the first slice that exist, and the
+        # refusal; then it is raised
         rec["series"] = part
         rec["wall_s"] = round(_time.perf_counter() - t0, 2)
         rec["refusal"] = dict(message=str(exc), exception=type(exc).__name__, slice=0)

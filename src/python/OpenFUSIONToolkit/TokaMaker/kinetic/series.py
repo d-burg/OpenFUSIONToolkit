@@ -250,6 +250,7 @@ Numerical defaults (documented; each a setting): the carried state lives on ``n_
 @ingroup doxy_oft_python
 '''
 
+import contextlib
 import copy
 import dataclasses
 import functools
@@ -286,13 +287,21 @@ CORE_RELAXATION_SERIES_REFUSAL = (
     "a series sets its core treatment from SeriesSettings.sawtooth (FIRST_SLICE_CORE) on every slice and steady "
     "state, and its model settings state that same treatment; choose it with SeriesSettings.sawtooth (sawtooth 'off' "
     "for no core treatment) and pass the series' own core_relaxation in the model settings")
-#: The ramp-up rule in a series (:attr:`.fit.FitSettings.ramp_rule`): the first slice follows the single-slice rule; a
+#: The ramp-up rule in a series (:attr:`.fit.FitSettings.ramp_rule`): the first slice follows the single-slice rule,
+#: with "auto" decided on its assembled, unfitted state (:data:`RAMP_FIRST_SLICE_START_RULE`); a
 #: later slice never applies it (the series evolves the current itself), so the filter fit runs with "off".
 RAMP_LATER_SLICES = _fit.SUPPLIED_STATE_RAMP_NOTE
 #: Why a first slice whose ramp-up rule chooses "held" is refused in this build.
 RAMP_FIRST_SLICE_REFUSAL = ("a first slice with the ramp-up term 'held' is not built in this module yet: its ramp current "
                             "must be released into the carried state (the first-slice ramp release, a later stage of "
                             "the series); start the series in flat top, or fit the slice on its own")
+#: When a first slice under the "auto" ramp-up rule is refused (:func:`.fit.series_first_slice_ramp`), and what the
+#: series records of the choice (``first_slice_ramp``).
+RAMP_FIRST_SLICE_START_RULE = (
+    "first slice, ramp_rule 'auto': the choice is made on the assembled, unfitted state (the starting geometry's "
+    "start-rule assembly of the fit's first center, no solve; fit.SERIES_FIRST_SLICE_RAMP_RULE) and a 'held' choice "
+    "refuses the series there, before any solve of the fit; at_start is that choice, after_fit the same measure on the "
+    "fitted state (the returned center's assembly; a record only, it decides nothing)")
 #: Status of the series record of that refusal (the NotImplementedError carries the record as ``series_record``).
 REFUSED_FIRST_SLICE_RAMP_HELD = "refused_first_slice_ramp_held"
 #: Why measured sawtooth crash times are refused in this build (the crash operator, its schedule and the
@@ -1300,6 +1309,29 @@ def run_series(fm, slices: List[SliceData], cfg, settings=None, start_psi=None, 
     return out
 
 
+def _first_slice_ramp_record(fit0, fr):
+    """RECORD of the first-slice fit's ramp-up choice under "auto" (:data:`RAMP_FIRST_SLICE_START_RULE`; it decides
+    nothing): ``at_start``, the fit's own choice (made on the starting geometry for a measured rising current; for any
+    other measure "off" whatever the state, ``made_on`` says where the fit formed s_meas), and ``after_fit``, the same
+    measure on the fitted state (:func:`.fit.ramp_auto_choice` on the returned center's assembly, no solve), and
+    whether the two classify the slice differently."""
+    keys = ("choice", "s_meas", "reason", "dip_dt_A_per_s", "i_ind_A")
+    r = fr.record.get("ramp")
+    at = None
+    if isinstance(r, dict):
+        at = {k: r.get(k) for k in keys}
+        at["made_on"] = r.get("source") or "the first center's solved state (the fit's RAMP_AUTO_RULE)"
+    try:
+        asm = fr.record["center"]["res"].assembly
+        choice, why, dip, i_ind, s_a = _fit.ramp_auto_choice(fit0.ramp_measure, asm)
+        after = dict(choice=choice, s_meas=s_a, reason=why, dip_dt_A_per_s=dip, i_ind_A=i_ind)
+        after["made_on"] = "the returned center's assembly (the fitted state)"
+    except (KeyError, TypeError, AttributeError) + _fit.RECORD_ERRORS as exc:  # a record never ends a series
+        after = dict(computed=False, reason=f"{type(exc).__name__}: {exc}"[:300])
+    differs = (None if at is None or "choice" not in after else at.get("choice") != after.get("choice"))
+    return dict(rule=RAMP_FIRST_SLICE_START_RULE, at_start=at, after_fit=after, classification_differs=differs)
+
+
 def _speed_kw(speed):
     """``speed`` as a keyword only when it is given (the calls without it are the calls as before)."""
     return {} if speed is None else dict(speed=speed)
@@ -1382,8 +1414,26 @@ def _run_series(fm, slices, cfg, settings=None, start_psi=None, initial_profiles
         if mode == "magnetics_fit":
             fit0 = dataclasses.replace(fit0, fit_groups=tuple(g for g in fit0.fit_groups if g != "mse"))
             out["initial_fit_groups"] = list(fit0.fit_groups)
-        fr = _fit.reconstruct(fm, sl0.kinetics, sl0.sources, cfg0, fit0, params0=p_relaxed,
-                              initial_profiles=initial_profiles, label=f"{sl0.label}:{mode}", **_speed_kw(speed))
+        def refuse_held(r_start, _sl0=sl0, _n0=n0):
+            # RAMP_FIRST_SLICE_START_RULE: a "held" choice on the starting geometry refuses the series before any
+            # solve of the first-slice fit; the series record up to the refusal (a record only) goes with the error
+            err = NotImplementedError(f"first slice {_sl0.label}: the ramp-up rule chose 'held' on the starting "
+                                      f"geometry (s_meas {r_start.get('s_meas')!r}/s), before its fit: "
+                                      + RAMP_FIRST_SLICE_REFUSAL)
+            out["first_slice_ramp"] = dict(rule=RAMP_FIRST_SLICE_START_RULE, at_start=r_start, after_fit=None)
+            out["slices"].append(dict(label=_sl0.label, time=_sl0.time, status=REFUSED_FIRST_SLICE_RAMP_HELD,
+                                      fit_status=None, n_solves=fm.n_solves - _n0, reason=str(err),
+                                      ramp=dict(r_start, rule="auto", threshold=_fit.RAMP_AUTO_MIN_RATE,
+                                                measure_rule=_fit.SERIES_FIRST_SLICE_RAMP_RULE)))
+            out.update(status=REFUSED_FIRST_SLICE_RAMP_HELD, reason=str(err), n_solves=fm.n_solves - n_solves0,
+                       wall_s=round(time.perf_counter() - t_all, 2))
+            _note_iterations(out, fm, its0)
+            err.series_record = out
+            raise err
+
+        with (_fit.series_first_slice_ramp(refuse_held) if fit0.ramp_rule == "auto" else contextlib.nullcontext()):
+            fr = _fit.reconstruct(fm, sl0.kinetics, sl0.sources, cfg0, fit0, params0=p_relaxed,
+                                  initial_profiles=initial_profiles, label=f"{sl0.label}:{mode}", **_speed_kw(speed))
         anchor_moves0 = int((fr.record.get("anchor_follow") or {}).get("n_moves_kept") or 0)
         retry0 = None
         if fit0.core_start == "staged_on_failure":
@@ -1405,6 +1455,8 @@ def _run_series(fm, slices, cfg, settings=None, start_psi=None, initial_profiles
                        wall_s=round(time.perf_counter() - t_all, 2))
             _note_iterations(out, fm, its0)
             return out
+        if fit0.ramp_rule == "auto":
+            out["first_slice_ramp"] = _first_slice_ramp_record(fit0, fr)
         r_ramp = fr.record.get("ramp") if isinstance(fr.record.get("ramp"), dict) else None
         if (r_ramp is not None and r_ramp.get("choice", r_ramp.get("rule")) == "held") or \
                 _cm.ramp_rate(_cm.full_params(fr.params)) is not None:

@@ -1240,6 +1240,40 @@ def test_mse_sigma_rescore_steers_nothing(tmp_path, device, fake_fit, monkeypatc
             assert c["sigma_other"] == pytest.approx(sig_fit["ida_lite"][lab]["sigma_fit"], rel=1e-14)
 
 
+def test_mse_sigma_rescore_takes_the_kfile_of_either_store(tmp_path, device, fake_fit):
+    '''On the IDA-lite route the record-only rescore takes the k-file sigma of the bit rules' store at the slice
+    (kfile_store "kfiles"); when the file holds no k-file there but the switch-on store does, that one's (kfile_store
+    "kfiles_mse_er", with a note); with neither, "not stored".  The k-file E_r route's record states where its raw
+    angle comes from and where the no-data test is made on each route.'''
+    path = fetch(tmp_path, device, profile_tree="PROF")[0]
+    ins = inputs(tmp_path)
+    fit = d3d.fit_kinetic_slice(path, T, out_dir=str(tmp_path / "a"), **ins)
+    r = fit.record["mse_sigma_rescore"]
+    assert r["status"] == "rescored" and r["kfile_store"] == "kfiles" and "kfile_store_note" not in r
+    fr = fit.record["fit_record"]
+    rescore = d3d.kinetic_fit._mse_sigma_rescore
+    only_on, none = str(tmp_path / "on.h5"), str(tmp_path / "none.h5")
+    for p, drop in ((only_on, ("kfiles",)), (none, ("kfiles", "kfiles_mse_er"))):
+        shutil.copy(path, p)
+        with h5py.File(p, "a") as h5:
+            for k in drop:
+                del h5[f"efit/{TREE}/{k}"]
+    r2 = rescore(only_on, T, TREE, fr, False)
+    on = d3d.mse_sigma_of(only_on, T, "kfile", source=TREE, kfile_item="kfiles_mse_er")
+    assert r2["status"] == "rescored" and r2["kfile_store"] == "kfiles_mse_er" and r2["other_sigma"] == on["rule"]
+    assert r2["kfile_store_note"].startswith("no k-file of the bit rules' store (kfiles) at the slice")
+    assert [c["sigma_other"] for c in r2["per_chord"]] == [on["sigma"][int(c["label"][4:])] for c in r2["per_chord"]]
+    r3 = rescore(none, T, TREE, fr, False)
+    assert r3["status"] == "not stored" and "kfiles_mse_er" in r3["reason"] and "kfile_store" not in r3
+    # the profile-fit route's other sigma (the stored arrays) has no k-file store
+    assert "kfile_store" not in rescore(only_on, T, TREE, fr, True)
+    R = d3d.kinetic_fit.MSE_ER_SOURCE_RULES
+    assert "raw angle TGAMMAUNCOR" in R["efit_kfile"]["mse_angles"]
+    assert "can differ from the EFIT run's stored TANGAM" in R["efit_kfile"]["mse_angles"]
+    assert "no-data test on EFIT's corrected angle" in R["efit_kfile"]["mse_chords"]
+    assert "no-data test on the stored raw angle, before this module's correction" in R["ida_lite"]["mse_chords"]
+
+
 def test_kinetic_case_layout(tmp_path, device):
     '''Paths only: <root>/<discharge>/discharge.h5 and t<ms>/ per slice with record.json and efit.geqdsk'''
     case = d3d.kinetic_case(str(tmp_path / "cases"), 5)

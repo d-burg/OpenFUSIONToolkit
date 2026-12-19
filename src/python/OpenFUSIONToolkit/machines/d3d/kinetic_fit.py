@@ -1331,16 +1331,19 @@ MSE_ER_BY_PROFILE_SOURCE = {"ida_lite": "ida_lite", "profile_fits": "efit_kfile"
 #: here: the sigma differs between the two routes).
 MSE_ER_SOURCE_RULES = {
     "ida_lite": dict(
-        mse_angles="the EFIT run's stored TANGAM, corrected by this module with the IDA-lite file's E_r and d psi_N/dR "
-                   "at the outboard midplane (E_R and E_Z at each chord); a chord outside the E_r table is dropped "
-                   "(at most mse_er_max_dropped)",
-        mse_chords="the EFIT run's stored MSE arrays: FWTGAM > 0, a finite sigma, |TANGAM| > 1e-8",
+        mse_angles="the EFIT run's stored TANGAM (the raw angle), corrected by this module with the IDA-lite file's "
+                   "E_r and d psi_N/dR at the outboard midplane (E_R and E_Z at each chord); a chord outside the E_r "
+                   "table is dropped (at most mse_er_max_dropped)",
+        mse_chords="the EFIT run's stored MSE arrays: FWTGAM > 0, a finite sigma, |TANGAM| > 1e-8 (the no-data test "
+                   "on the stored raw angle, before this module's correction)",
         mse_sigma="1 / FWTGAM of the EFIT run's stored MSE arrays"),
     "efit_kfile": dict(
         mse_angles="TGAMMA of the EFIT run's switch-on k-file at the slice: EFIT's own E_r-corrected angle (toroidal "
-                   "rotation term only), TGAMMAUNCOR the uncorrected one; no correction of this module",
-        mse_chords="the k-file's MSE block: FWTGAM > 0, SGAMMA finite and > 0, |TGAMMA| > 1e-8; no chord dropped for an "
-                   "E_r table",
+                   "rotation term only), formed by EFIT from the k-file's own raw angle TGAMMAUNCOR (EFIT's read of "
+                   "the raw MSE data for the slice, which can differ from the EFIT run's stored TANGAM that the "
+                   "IDA-lite route corrects); no correction of this module",
+        mse_chords="the k-file's MSE block: FWTGAM > 0, SGAMMA finite and > 0, |TGAMMA| > 1e-8 (the no-data test on "
+                   "EFIT's corrected angle, not on the raw one); no chord dropped for an E_r table",
         mse_sigma="SGAMMA / FWTGAM of the switch-on k-file (EFIT's own MSE sigma)")}
 #: The profile fits' radial coordinate: normalized toroidal rho (OMAS d3d core-profiles mapping,
 #: ``grid.rho_tor_norm``); the profiles are placed on the fit's own surfaces by it.
@@ -2096,7 +2099,8 @@ def _mse_sigma_rescore(data, t, tree, fit_record, efit_er):
     '''``record["mse_sigma_rescore"]``: the fitted state's MSE chi^2 (total and per chord) recomputed with the other
     MSE sigma (:func:`.fit_inputs.mse_sigma_rescore`) -- on the profile-fit route (the switch-on k-file's sigma) with
     the EFIT run's stored ``1 / FWTGAM``, on the IDA-lite route (the stored ``1 / FWTGAM``) with the k-file's
-    ``SGAMMA / FWTGAM`` (the bit rules' k-file at the slice).  A record only, made after the fit from its own rows: it
+    ``SGAMMA / FWTGAM`` (the bit rules' k-file at the slice, or the switch-on store's when the bit rules' store holds
+    none there; ``kfile_store`` says which).  A record only, made after the fit from its own rows: it
     steers nothing; what the file does not hold is "not stored", anything else it cannot do "not run".'''
     from .fit_inputs import mse_sigma_of, mse_sigma_rescore
     fit_rule = MSE_ER_SOURCE_RULES["efit_kfile" if efit_er else "ida_lite"]["mse_sigma"]
@@ -2105,12 +2109,25 @@ def _mse_sigma_rescore(data, t, tree, fit_record, efit_er):
     if not rows:
         return {"status": "not run", "reason": "the fit has no MSE rows (no MSE group in the fit)",
                 "fit_sigma": fit_rule}
+    store = {}
     try:
         o = mse_sigma_of(data, t, other, source=tree)
+        if other == "kfile":
+            store = {"kfile_store": "kfiles"}
     except ValueError as e:
-        return {"status": "not stored", "reason": f"{other}: {e}", "fit_sigma": fit_rule}
+        if other != "kfile":
+            return {"status": "not stored", "reason": f"{other}: {e}", "fit_sigma": fit_rule}
+        # no k-file of the bit rules at the slice: the switch-on store's k-file, when the file holds one there
+        try:
+            o = mse_sigma_of(data, t, other, source=tree, kfile_item="kfiles_mse_er")
+        except ValueError as e2:
+            return {"status": "not stored", "reason": f"{other}: {e}; {e2}", "fit_sigma": fit_rule}
+        store = {"kfile_store": "kfiles_mse_er",
+                 "kfile_store_note": "no k-file of the bit rules' store (kfiles) at the slice: the switch-on store's "
+                                     "(kfiles_mse_er) SGAMMA / FWTGAM is used (EFIT sets SGAMMA to 100 on a chord it "
+                                     "did not correct)"}
     try:
-        return dict(status="rescored", **mse_sigma_rescore(rows, o, fit_rule=fit_rule))
+        return dict(status="rescored", **store, **mse_sigma_rescore(rows, o, fit_rule=fit_rule))
     except Exception as exc:  # a record only: never fails the fit
         return {"status": "not run", "reason": f"{type(exc).__name__}: {str(exc)[:400]}", "fit_sigma": fit_rule}
 

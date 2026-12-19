@@ -1143,7 +1143,8 @@ def _slice_q_axis_uncertainty(fit_rec, filt_rec):
 
 
 def _slice_record(fm, res, sl, label, extra=None):
-    """Distilled record of one solved slice (no measured values)."""
+    """Distilled record of one solved slice (no measured values).  The solver's statistics go through the single-slice
+    record's function (:func:`.fit.stats_record`): q as |q|, the solver's signed values in ``q_solver_signed``."""
     ms = sl.measurements
     tab = rep = None
     summ = None
@@ -1171,7 +1172,7 @@ def _slice_record(fm, res, sl, label, extra=None):
     lag = res.lag
     out = dict(label=label, time=sl.time, status=res.status, passes=res.passes, wall_s=res.wall_s,
                chi2=summ,
-               chi2_report=rep, stats=st, q_check=res.record.get("q_check"), reason=res.record.get("reason"),
+               chi2_report=rep, stats=_fit.stats_record(st), q_check=res.record.get("q_check"), reason=res.record.get("reason"),
                pass_trace=[{k: p.get(k) for k in ("k", "dj", "q_max_rel", "solve_status", "its", "anderson_mixed",
                                                   "anderson_fallback", "anderson_restart", "d_axis_m")}
                            for p in res.record.get("passes", [])],
@@ -2017,14 +2018,19 @@ def _relaxed_start_guard(res0, sl0, mode):
     """Warn when the first slice's relaxed-current start is applied outside its range: reference q_min >
     :data:`RELAXED_GUARD_Q_MIN` or non-inductive (bootstrap + driven) current fraction >
     :data:`RELAXED_GUARD_F_NI`.  The reference q_min is ``sl0.meta["reference_q_min"]`` when given (e.g. the
-    reference equilibrium's), else the first slice's solved equilibrium's q on rho_tor,norm <= 0.95.  A
-    warning only (recorded); nothing is refused."""
+    reference equilibrium's), else the first slice's solved equilibrium's q on rho_tor,norm <= 0.95; it is compared
+    and recorded as |q| (a q given in a frame with B_T < 0 is negative), the value as given beside it
+    (``q_min_as_given``).  A warning only (recorded); nothing is refused."""
     import warnings
     ph = res0.lag["phys"] if res0.lag is not None else None
     qmin, qsrc = sl0.meta.get("reference_q_min"), "slice meta reference_q_min"
     if qmin is None and ph is not None:
         m = np.asarray(ph["rho"]) <= 0.95
-        qmin, qsrc = float(np.min(np.asarray(ph["q"])[m])), "first slice's solved equilibrium (rho_tor,norm <= 0.95)"
+        qmin = float(np.min(np.abs(np.asarray(ph["q"])[m])))
+        qsrc = "first slice's solved equilibrium (rho_tor,norm <= 0.95)"
+    q_given = qmin
+    if qmin is not None:
+        qmin = abs(float(qmin))
     fr = (res0.assembly or {}).get("fractions") or {}
     fni = float(fr.get("bootstrap", 0.0) + fr.get("driven", 0.0)) if fr else None
     reasons = []
@@ -2032,8 +2038,8 @@ def _relaxed_start_guard(res0, sl0, mode):
         reasons.append(f"reference q_min = {qmin:.3g} > {RELAXED_GUARD_Q_MIN}")
     if fni is not None and fni > RELAXED_GUARD_F_NI:
         reasons.append(f"non-inductive fraction = {fni:.3g} > {RELAXED_GUARD_F_NI}")
-    rec = dict(mode=mode, q_min=qmin, q_min_source=qsrc, f_ni=fni, q_min_limit=RELAXED_GUARD_Q_MIN,
-               f_ni_limit=RELAXED_GUARD_F_NI, warned=bool(reasons), reasons=reasons)
+    rec = dict(mode=mode, q_min=qmin, q_min_as_given=q_given, q_min_source=qsrc, f_ni=fni,
+               q_min_limit=RELAXED_GUARD_Q_MIN, f_ni_limit=RELAXED_GUARD_F_NI, warned=bool(reasons), reasons=reasons)
     if reasons:
         warnings.warn(f"the first slice's start rests on a relaxed ohmic current ({mode}) outside its range of "
                       f"applicability: {'; '.join(reasons)}", RuntimeWarning, stacklevel=3)

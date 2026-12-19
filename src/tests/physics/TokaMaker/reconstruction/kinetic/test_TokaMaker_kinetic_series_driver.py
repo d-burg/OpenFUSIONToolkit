@@ -1076,6 +1076,34 @@ def test_relaxed_start_guard_warns_outside_its_range(monkeypatch):
                             SE.SeriesSettings(initial="relaxed", sawtooth="off", filter=False))
     assert out["relaxed_start_guard"]["warned"] and out["status"] == "completed"
 
+
+@pytest.mark.parametrize("ip_sign,f0_sign", [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)])
+def test_slice_q_records_and_the_relaxed_start_guard_use_the_q_magnitude(ip_sign, f0_sign):
+    """The solver's q carries the sign of F0 in its own frame.  A series slice's ``stats`` go through the
+    single-slice record's function (``fit.stats_record``): |q|, the signed values in ``q_solver_signed``, the other
+    entries unchanged; the relaxed-start guard compares and records |q_min|, for all four sign combinations."""
+    lag = _lag(q0=1.1)
+    fm = FakeFM(dict(pred=lag), F0=f0_sign * GEO.F0)
+    fm.orientation = OR.Orientation.from_values(ip_sign, fm.F0, source="test stand-in")
+    res = _result(lag, _steady(lag, IP0))
+    signed = dict(q_0=f0_sign * 1.08, q_95=f0_sign * 3.40, q_90=f0_sign * 2.90)
+    res.solve.stats = dict(signed, l_i=0.92)
+    sl = _slices([0.0], [ip_sign * IP0], F0s=[fm.F0])[0]
+    rec = SE._slice_record(fm, res, sl, "s0")
+    assert rec["stats"] == FIT.stats_record(res.solve.stats)
+    assert (rec["stats"]["q_0"], rec["stats"]["q_95"], rec["stats"]["q_90"]) == (1.08, 3.40, 2.90)
+    assert rec["stats"]["q_solver_signed"] == signed and rec["stats"]["l_i"] == 0.92
+    for given, warned in ((1.55, True), (1.10, False)):
+        sl.meta["reference_q_min"] = f0_sign * given
+        g = SE._relaxed_start_guard(res, sl, "relaxed")
+        assert g["warned"] is warned and g["q_min"] == given and g["q_min_as_given"] == f0_sign * given
+    # without a given reference: the slice's own equilibrium, |q| also where its q is given with a sign
+    del sl.meta["reference_q_min"]
+    res.lag = dict(lag, phys=dict(lag["phys"], q=f0_sign * np.asarray(lag["phys"]["q"])))
+    m = np.asarray(lag["phys"]["rho"]) <= 0.95
+    assert SE._relaxed_start_guard(res, sl, "relaxed")["q_min"] == np.min(np.asarray(lag["phys"]["q"])[m])
+
+
 # ---------------------------------------------------------------- moving anchor target: the carried target is re-tested
 class _AnchorFM:
     """Only what ``series._filter_carried`` touches: a state, a probe correction and an anchor target."""

@@ -121,7 +121,8 @@ def test_a_filter_fit_that_is_not_absorbed_names_its_values_as_not_carried(monke
         f = rec["filter"]
         assert f["absorbed"] is False and f["not_carried"]["rule"] == SE.FILTER_NOT_CARRIED_RULE
         assert f["not_carried"]["entries"] == ["free", "theta", "sigma", "covariance", "a_corr", "a_eta",
-                                               "correction_size", "chi2", "flux_offset", "ip_fit"]
+                                               "correction_size", "chi2", "flux_offset", "ip_fit",
+                                               "q_axis_uncertainty"]
         # what the rule says: the standing corrections and the correction term stay the first-slice fit's
         assert rec["standing_correction_source"] == list(CF.AMPS)
         assert rec["core_conductivity_correction"]["a_eta_carried"] == CF.ETA
@@ -174,8 +175,9 @@ NEW_Q_KEYS = {"q_axis_uncertainty"}
 @pytest.mark.parametrize("status", ["converged", NOT_ABSORBED])
 def test_every_fit_and_slice_records_the_axis_q_record(monkeypatch, status):
     """The first-slice fit's and every filter fit's axis-q record are in their series records; each slice states the
-    record of the fit made at it (``fit_role``), a filter fit that is not absorbed with the note that it is not the
-    slice's scored equilibrium; the series record is otherwise unchanged."""
+    record of the fit made at it (``fit_role``).  A filter fit that is not absorbed keeps its own record in the filter
+    block, with the note that it is not the slice's scored equilibrium, named among the entries not carried; the slice
+    states none (``computed`` False, the reason).  The series record is otherwise unchanged."""
     out = _series_q(monkeypatch, status)
     s0 = out["slices"][0]
     assert s0["fit"]["q_axis_uncertainty"]["q0"] == 0.9
@@ -185,10 +187,14 @@ def test_every_fit_and_slice_records_the_axis_q_record(monkeypatch, status):
         assert f["q_axis_uncertainty"]["q0"] == 1.1 and f["q_axis_uncertainty"]["free"] == f["free"]
         absorbed = status == "converged"
         assert ("note" in f["q_axis_uncertainty"]) is (not absorbed)
-        if not absorbed:
-            assert f["q_axis_uncertainty"]["note"] == SE.Q_AXIS_UNCERTAINTY_NOT_ABSORBED
         assert rec["q_axis_uncertainty"]["fit_role"] == ("filter fit (absorbed)" if absorbed else
                                                          "filter fit (not absorbed)")
+        if not absorbed:
+            assert f["q_axis_uncertainty"]["note"] == SE.Q_AXIS_UNCERTAINTY_NOT_ABSORBED
+            assert "q_axis_uncertainty" in f["not_carried"]["entries"]
+            assert rec["q_axis_uncertainty"] == dict(computed=False, reason=SE.Q_AXIS_UNCERTAINTY_FILTER_NOT_ABSORBED,
+                                                     fit_role="filter fit (not absorbed)")
+            continue
         assert {k: v for k, v in rec["q_axis_uncertainty"].items() if k != "fit_role"} == f["q_axis_uncertainty"]
     # a fit whose record holds none says so
     ref = _series_q(monkeypatch, status, with_q=False)

@@ -1128,6 +1128,11 @@ Q_AXIS_UNCERTAINTY_NO_FIT = ("no fit at this slice (the evolved, unfitted predic
 #: Note of a filter fit's ``q_axis_uncertainty`` record when the fit is not absorbed.
 Q_AXIS_UNCERTAINTY_NOT_ABSORBED = ("the filter fit is not absorbed: this record is of the fit's own last center, not of "
                                    "the slice's scored equilibrium (the evolved, unfitted prediction)")
+#: Reason of a slice's ``q_axis_uncertainty`` record where the slice's filter fit is not absorbed.
+Q_AXIS_UNCERTAINTY_FILTER_NOT_ABSORBED = (
+    "the filter fit at this slice is not absorbed: the slice's scored equilibrium is the evolved, unfitted prediction, "
+    "which has no final Jacobian, so no axis-q uncertainty; the discarded fit's own record is "
+    "filter['q_axis_uncertainty'] (not carried: filter['not_carried'])")
 
 
 def _q_axis_uncertainty_of(fr):
@@ -1138,12 +1143,16 @@ def _q_axis_uncertainty_of(fr):
 
 def _slice_q_axis_uncertainty(fit_rec, filt_rec):
     """RECORD: the slice's axis-q record (``q_axis_uncertainty``): that of the fit made at the slice (the first-slice
-    fit, else the filter fit, with ``fit_role``), else :data:`Q_AXIS_UNCERTAINTY_NO_FIT`."""
+    fit, else an absorbed filter fit, with ``fit_role``); where the filter fit is not absorbed, ``computed`` False with
+    :data:`Q_AXIS_UNCERTAINTY_FILTER_NOT_ABSORBED` (the discarded fit's record stays in the filter block); else
+    :data:`Q_AXIS_UNCERTAINTY_NO_FIT`."""
     if isinstance(fit_rec, dict) and fit_rec.get("q_axis_uncertainty") is not None:
         return dict(fit_rec["q_axis_uncertainty"], fit_role="first-slice fit")
     if isinstance(filt_rec, dict) and filt_rec.get("q_axis_uncertainty") is not None:
-        return dict(filt_rec["q_axis_uncertainty"],
-                    fit_role="filter fit (" + ("absorbed" if filt_rec.get("absorbed") else "not absorbed") + ")")
+        if not filt_rec.get("absorbed"):
+            return dict(computed=False, reason=Q_AXIS_UNCERTAINTY_FILTER_NOT_ABSORBED,
+                        fit_role="filter fit (not absorbed)")
+        return dict(filt_rec["q_axis_uncertainty"], fit_role="filter fit (absorbed)")
     return dict(computed=False, reason=Q_AXIS_UNCERTAINTY_NO_FIT)
 
 
@@ -2227,7 +2236,7 @@ def _filter_slice(fm, sl, cfg, s, p_pred, state_fn, holder, res, ip1, speed=None
 #: The entries of a filter fit's record that are the fit's own fitted values and chi^2 terms (a record of a fit that
 #: is not absorbed names those it holds in ``filter["not_carried"]``).
 FILTER_NOT_CARRIED_ENTRIES = ("free", "theta", "sigma", "covariance", "a_corr", "a_eta", "correction_size", "chi2",
-                              "flux_offset", "ip_fit")
+                              "flux_offset", "ip_fit", "q_axis_uncertainty")
 #: The rule recorded with a filter fit that is not absorbed (``filter["not_carried"]["rule"]``).
 FILTER_NOT_CARRIED_RULE = (
     "the filter fit is not absorbed: the fitted parameters and chi^2 terms named in 'entries' are those of the fit's "

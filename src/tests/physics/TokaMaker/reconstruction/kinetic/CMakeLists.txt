@@ -114,3 +114,4 @@ configure_file( test_TokaMaker_kinetic_series_core_conductivity.py ${CMAKE_CURRE
 configure_file( test_TokaMaker_kinetic_series_corrected_floor.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_series_first_slice_retry.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
 configure_file( test_TokaMaker_kinetic_series_fit_records.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )
+configure_file( test_TokaMaker_kinetic_series_refit_core_record.py ${CMAKE_CURRENT_BINARY_DIR} COPYONLY )

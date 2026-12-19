@@ -197,7 +197,8 @@ states under the q floor, one steady state otherwise) and no advance over the in
 single-slice state is computed once per fit.  The state a fit's center scored and the state carried on from the
 slice are the same state (re-made on the accepted center's equilibrium with the center's parameters); an absorbed
 fit's amplitudes become the standing source of every later interval.  A prediction slice and a non-absorbed fit keep
-the standing amplitudes.
+the standing amplitudes.  A trial state's core record describes the trial state's own q, not the prediction's end
+(:data:`REFIT_CORE_RECORD_RULE`; a record only).
 
 The first slice's corrections (``SeriesSettings.first_slice_corrections``, :data:`FIRST_SLICE_CORRECTION_RULES`).
 Default ``"standing_source"``: the first slice's fitted amplitudes are the first standing source.
@@ -388,6 +389,24 @@ FILTER_CORRECTION_RULE = ("a filter fit refits the standing current corrections 
                           "trial's geometry minus the single-slice state of the prediction's parameters on the "
                           "prediction's geometry (the single-slice columns, geometry response included); an absorbed "
                           "fit's amplitudes are the standing source of every later interval (no in-window source)")
+#: The core record of a filter fit's trial state (:func:`_refit_core_record`; recorded with it as
+#: ``refit_record.rule``).
+REFIT_CORE_RECORD_RULE = (
+    "a filter fit's trial state is the prediction's end state plus the change of the single-slice state, so the "
+    "entries of the core record that describe the end state's own q are recomputed on the trial state (its model "
+    "part under the model-state floor, the whole state under floor_state 'corrected'): state_branch, "
+    "rho_floor_crossings, q_min_model_end and q_axis_model_end, on the trial's geometry; the prediction's values are "
+    "kept in refit_record.prediction.  The floor's region (rho_floor, rho_floor_inner, floor_branch, acted, "
+    "n_cells_flattened) stays the prediction's end region: it is the region with whose resistivity the state's "
+    "profiles are made (current_model._supplied_floor_solver), so it is not changed here; the single-slice floor "
+    "regions of the trial's and of the prediction's parameters, whose difference the trial state adds, are recorded "
+    "in refit_record.region_single_slice.  The step, switch and floor-effect entries describe the prediction's "
+    "advance over the interval.  The radii inside refit_record are on the diffusion domain's rho.  A record only: "
+    "nothing reads it, no solve is made for it")
+#: The core-record entries :func:`_refit_core_record` recomputes on a trial state.
+REFIT_CORE_RECOMPUTED = ("state_branch", "rho_floor_crossings", "q_min_model_end", "q_axis_model_end")
+#: The entries of a floor record kept in ``refit_record.region_single_slice``.
+REFIT_REGION_KEYS = ("floor_branch", "acted", "rho_floor", "rho_floor_inner", "n_cells_flattened")
 #: How the first slice's fitted corrections act in the later intervals (``SeriesSettings.first_slice_corrections``;
 #: recorded).  ``"start_state_only"`` is not the default: it is kept only so that the engine cross-check and the ported
 #: engine tests run at their original values.
@@ -650,13 +669,17 @@ def floor_settings_record(cfg):
     return out
 
 
-def _model_steady(lag, jni_model, ip, s, cfg, rf, sigma=None):
+def _model_steady(lag, jni_model, ip, s, cfg, rf, sigma=None, floor_box=None):
     """The single-slice core-treated steady state of the sources ``jni_model`` at the Ip target ``ip`` on the
     faces ``rf``: the floored steady state under the q floor (:func:`.sawtooth.resistive_floor_steady` with the floor's
-    options, as :func:`.current_model.assemble`), else the plain steady state; ``sigma`` as :func:`_standing_part0`."""
+    options, as :func:`.current_model.assemble`), else the plain steady state; ``sigma`` as :func:`_standing_part0`.
+    ``floor_box`` (a dict, optional): receives the floor's record under ``"record"`` (a record only)."""
     sol = _cm.build_solver(lag, jni_model, abs(float(ip)), sigma=sigma)
     if s.sawtooth == "q_floor":
-        return _saw.resistive_floor_steady(sol, rf, cfg.q_floor, **floor_options(cfg))[0]
+        st, rec, _ = _saw.resistive_floor_steady(sol, rf, cfg.q_floor, **floor_options(cfg))
+        if floor_box is not None:
+            floor_box["record"] = rec
+        return st
     return sol.steady_state(rf)
 
 
@@ -673,7 +696,7 @@ def _correction_response(lag, jni_model, cfg, amps, ip, rf, sigma=None):
     return np.asarray(st_c.psi, float) - np.asarray(st_m.psi, float), float(st_c.psi_boundary - st_m.psi_boundary)
 
 
-def _single_slice_state(lag, sl, cfg, s, params, ip, rf):
+def _single_slice_state(lag, sl, cfg, s, params, ip, rf, floor_box=None):
     """The single-slice state of the parameters ``params`` on ``lag`` at the Ip target ``ip`` on the faces ``rf``
     (what :func:`.current_model.assemble` makes without a supplied state, the series' core treatment in place of
     ``cfg.core_relaxation``), as ``(psi, psi_boundary, part)``: under the q floor the floored steady state of the model
@@ -681,7 +704,8 @@ def _single_slice_state(lag, sl, cfg, s, params, ip, rf):
     correction part); under the q floor on the corrected state (:func:`on_corrected`) the floored steady state with the
     corrections among the sources, as :func:`.current_model.assemble` makes it (``part`` None: no split); otherwise the
     plain steady state with the corrections among the sources (``part`` None).  The conductivity is the one of the
-    parameters' core conductivity correction (:func:`_conductivity`)."""
+    parameters' core conductivity correction (:func:`_conductivity`).  ``floor_box``: as :func:`_model_steady` (the
+    floor's record of the floored steady state; a record only)."""
     jni = _jni(lag, sl.kinetics, sl.sources, params)
     amps = tuple(float(v) for v in _cm.full_params(params)["a_corr"])
     sig = _conductivity(lag, cfg, params)
@@ -689,10 +713,10 @@ def _single_slice_state(lag, sl, cfg, s, params, ip, rf):
         # every source in one solver, in the order of assemble (bootstrap + driven + corrections, zero when none)
         jc = (_standing_source(lag, cfg, abs(float(ip)), amps) if any(a != 0.0 for a in amps)
               else np.zeros_like(np.asarray(lag["phys"]["psi_n"], float)))
-        m = _model_steady(lag, jni + jc, ip, s, cfg, rf, sigma=sig)
+        m = _model_steady(lag, jni + jc, ip, s, cfg, rf, sigma=sig, floor_box=floor_box)
         return np.asarray(m.psi, float), float(m.psi_boundary), None
     if s.sawtooth == "q_floor":
-        m = _model_steady(lag, jni, ip, s, cfg, rf, sigma=sig)
+        m = _model_steady(lag, jni, ip, s, cfg, rf, sigma=sig, floor_box=floor_box)
         r = _correction_response(lag, jni, cfg, amps, ip, rf, sigma=sig)
         return np.asarray(m.psi, float) + r[0], float(m.psi_boundary) + r[1], r
     if any(a != 0.0 for a in amps):
@@ -739,9 +763,12 @@ def _refit_state(lag, ref, sl, cfg, s, p_pred, params, amps_prev, ip_pred):
         return CurrentState(rf, end.psi, end.psi_boundary, end.time, meta), amps_prev, None
     ip_new = ip_pred if float(pp["ip_rel"]) == float(p0["ip_rel"]) else _slice_ip(sl) * (1.0 + float(pp["ip_rel"]))
     if "single_slice" not in ref:
-        ref["single_slice"] = _single_slice_state(ref["lag"], sl, cfg, s, p_pred, ip_pred, rf)
+        box0 = {}
+        ref["single_slice"] = _single_slice_state(ref["lag"], sl, cfg, s, p_pred, ip_pred, rf, floor_box=box0)
+        ref["single_slice_floor"] = box0.get("record")
     old = ref["single_slice"]
-    new = _single_slice_state(lag, sl, cfg, s, params, ip_new, rf)
+    box = {}
+    new = _single_slice_state(lag, sl, cfg, s, params, ip_new, rf, floor_box=box)
     d_psi, d_pb = new[0] - old[0], new[1] - old[1]
     if a_new == a_old and same_model and not np.any(d_psi) and d_pb == 0.0:
         return CurrentState(rf, end.psi, end.psi_boundary, end.time, meta), amps_prev, None
@@ -753,6 +780,10 @@ def _refit_state(lag, ref, sl, cfg, s, p_pred, params, amps_prev, ip_pred):
         pp0, pb0 = (np.zeros(rf.size - 1), 0.0) if part is None else (np.asarray(part[0], float), float(part[1]))
         meta["standing_correction_part"] = (pp0 + (new[2][0] - old[2][0]), pb0 + (new[2][1] - old[2][1]))
     st = CurrentState(rf, np.asarray(end.psi, float) + d_psi, float(end.psi_boundary) + d_pb, end.time, meta)
+    if (st.meta.get("core") or {}).get("core_relaxation") == "q_floor":
+        # the core record describes the trial state, not the prediction's end (REFIT_CORE_RECORD_RULE; a record only)
+        st.meta["core"] = _refit_core_record(st.meta["core"], st, lag["geom"].phi_b, ref.get("single_slice_floor"),
+                                             box.get("record"))
     amps = a_new if (amps_prev is not None or any(a != 0.0 for a in a_new)) else None
     rec = dict(amplitudes_from=list(a_old), amplitudes_to=list(a_new), ip_target_from_A=float(ip_pred),
                ip_target_to_A=float(ip_new), model_change=not same_model,
@@ -760,6 +791,47 @@ def _refit_state(lag, ref, sl, cfg, s, p_pred, params, amps_prev, ip_pred):
                                                                                           float(end.psi_boundary))),
                                                                        1e-300)))
     return st, amps, rec
+
+
+def _refit_core_record(core, state, phi_b, floor_pred, floor_trial):
+    """The core record of a filter fit's trial ``state`` (:data:`REFIT_CORE_RECORD_RULE`; a record only, a new dict):
+    the prediction's end record ``core`` with :data:`REFIT_CORE_RECOMPUTED` recomputed from the trial state's own q
+    (:func:`.sawtooth.face_q` with the boundary toroidal flux ``phi_b`` of the trial's geometry) -- of its model part
+    (the state minus its standing correction part, :func:`standing_part`) where it carries one, else of the whole
+    state, as :func:`advance_q_floor` records the end state -- and ``refit_record``: the rule, the prediction's
+    values of those entries, and the single-slice floor regions of the prediction's (``floor_pred``) and of the
+    trial's (``floor_trial``) parameters (:data:`REFIT_REGION_KEYS`; None where not known).  The entries the
+    assembly reads (the floor's region, its state and ``q_floor``) are not changed.  A numerical failure is recorded
+    (``refit_record.computed`` False) and the prediction's values are kept."""
+    out = dict(core)
+    qf = float(core["q_floor"])
+    prev = {k: copy.deepcopy(core.get(k)) for k in REFIT_CORE_RECOMPUTED}
+    rec = dict(rule=REFIT_CORE_RECORD_RULE, recomputed=list(REFIT_CORE_RECOMPUTED), prediction=prev,
+               region_single_slice=dict(
+                   prediction=None if floor_pred is None else {k: floor_pred.get(k) for k in REFIT_REGION_KEYS},
+                   trial=None if floor_trial is None else {k: floor_trial.get(k) for k in REFIT_REGION_KEYS}))
+    try:
+        part = standing_part(state)
+        st = state
+        if part is not None and core.get("floor_state") != "corrected":
+            st = CurrentState(state.rho_faces, np.asarray(state.psi, float) - np.asarray(part[0], float),
+                              float(state.psi_boundary) - float(part[1]), state.time)
+        rec["state_part"] = "whole state" if st is state else "model part (the standing correction part removed)"
+        q = _saw.face_q(st, phi_b)
+        rf = np.asarray(st.rho_faces, float)
+        try:
+            branch = _saw.floor_region(rf, q, qf)["branch"]
+        except _saw.QFloorRefused as exc:      # q below the floor at the domain edge: recorded, not refused here
+            branch = None
+            rec["state_branch_reason"] = f"{type(exc).__name__}: {exc}"[:300]
+        out.update(state_branch=branch, rho_floor_crossings=_saw.floor_crossings(rf, q, qf),
+                   q_min_model_end=float(np.nanmin(q)), q_axis_model_end=float(q[0]))
+        rec["computed"] = True
+    except _fit.RECORD_ERRORS as exc:  # a record's numerical failure never ends a series; others raise
+        out.update(prev)
+        rec.update(computed=False, reason=f"{type(exc).__name__}: {exc}"[:300])
+    out["refit_record"] = rec
+    return out
 
 
 def interval_solver(lag0, lag1, jni0, jni1, t0, t1, ip0, ip1, sigma0=None, sigma1=None):

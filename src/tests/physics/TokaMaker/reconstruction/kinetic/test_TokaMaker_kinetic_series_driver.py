@@ -1314,6 +1314,42 @@ def test_a_filter_fit_that_is_not_absorbed_changes_nothing_that_is_carried(monke
 
 
 
+
+def test_a_retest_with_neither_fit_absorbed_changes_nothing_that_is_carried(monkeypatch):
+    """The re-test of a carried anchor target (``anchor_carry_retest=True``) where neither filter fit is absorbed,
+    through the real ``_filter_carried``, ``_filter_slice`` and ``_filter_absorb`` with a stand-in fit that keeps a move
+    and changes the solver's state and probe correction: the slice is the evolved prediction, and the solver's state,
+    probe correction, carried state, the carried target and the move count along the chain are as before the slice."""
+    fm = _AnchorFM()
+    fm.n_solves = 0
+    before = fm.anchor_target()
+    calls = []
+
+    def reconstruct(fm_, kin, src, cfg, settings, params0=None, start=None, label="", state_fn=None, **kw):
+        calls.append(np.array_equal(fm_.anchor_target(), fm_.reference_boundary))
+        fm_.set_anchor_target(fm_.anchor_target() + 0.02)
+        fm_.state, fm_.probe_correction = "fit_center", np.ones(1)
+        fm_.n_solves += 3
+        return SimpleNamespace(status="max_iter", free=["a_corr_0"], theta=np.zeros(1), sigma=np.ones(1),
+                               params=dict(a_corr=(0.0, 0.0, 0.0)), chi2=dict(data=1.0),
+                               record=dict(center=None, specs={}, n_solves=3, wall_s=0.0,
+                                           anchor_follow=dict(n_moves_kept=1)))
+
+    monkeypatch.setattr(SE._fit, "reconstruct", reconstruct)
+    s = SE.SeriesSettings(filter=True, anchor_carry_retest=True,
+                          filter_fit=FIT.FitSettings(free=("a_corr",), anchor_follow=True, anchor_follow_max_steps=2))
+    holder, box = dict(end="evolved"), dict(moves=3, carried=True)
+    sl = SimpleNamespace(kinetics=None, sources=None, label="s1")
+    filt, res = SE._filter_carried(fm, sl, _cfg(), s, {}, None, holder, "res_pred", 1.0, box)
+    assert calls == [True, False]                       # the reference fit, then the carried one
+    assert filt["absorbed"] is False and res == "res_pred"
+    assert fm.state == "evolved" and np.array_equal(fm.probe_correction, np.zeros(1)) and holder == dict(end="evolved")
+    assert np.array_equal(fm.anchor_target(), before) and box == dict(moves=3, carried=True)
+    assert fm.anchor_offset() is not None
+    assert filt["anchor_retest"]["kept"] == "neither" and "nothing carried changes" in filt["anchor_retest"][
+        "neither_rule"]
+
+
 @pytest.mark.parametrize("status", ["stalled_no_significant_descent", "converged"])
 def test_a_filter_fit_that_is_not_absorbed_puts_the_dropped_anchor_rows_back(monkeypatch, status):
     """A filter fit with ``anchor_xpoint_points="drop"`` removes the anchor rows near the X-point for the fit

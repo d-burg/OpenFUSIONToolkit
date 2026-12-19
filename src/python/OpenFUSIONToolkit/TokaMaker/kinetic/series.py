@@ -366,6 +366,11 @@ RETEST_DEFERRAL_RULE = ("the re-test's reference fit (the slice's own reference 
                         "Jacobian that would have failed is not seen; the carried fit is the answer either way); "
                         "otherwise it is completed after the carried fit, at its "
                         "own center and anchor target, and the comparison is made as without the option")
+#: The re-test when neither of its two filter fits is absorbed (``filter["anchor_retest"]["neither_rule"]``).
+RETEST_NEITHER_RULE = ("neither filter fit of the re-test is absorbed: the slice is the evolved, unfitted prediction "
+                       "and nothing carried changes -- the solver's state, probe correction, carried state and the "
+                       "carried anchor target are those before the slice's fits, and the moves kept along the carried "
+                       "chain stay counted")
 #: How a filter fit treats the current corrections (recorded in every series result).
 FILTER_CORRECTION_RULE = ("a filter fit refits the standing current corrections with the single-slice model and "
                           "prior: its amplitudes are the total standing amplitudes (prior N(0, 0.02 Ip) on each "
@@ -2093,7 +2098,9 @@ def _filter_carried(fm, sl, cfg, s, p_pred, state_fn, holder, res, ip1, box, spe
     one on the carried target (with the further moves the settings allow).  The carried one is used only if it is
     absorbed and its fitted chi^2 (``chi2["data"]``) is lower than the reference one's (or the reference one is not
     absorbed); otherwise the reference fit is the slice's answer, the target is the reference boundary again, and
-    nothing is carried on.  The comparison is recorded (``filter["anchor_retest"]``).
+    nothing is carried on.  Where neither fit is absorbed nothing carried changes (:data:`RETEST_NEITHER_RULE`): the
+    slice keeps its evolved prediction on the carried target with the move count as before.  The comparison is
+    recorded (``filter["anchor_retest"]``).
 
     With ``anchor_follow_defer_final_jacobian`` on in ``SeriesSettings.filter_fit`` (the default) the reference fit's
     final Jacobian is made only if the reference fit is the slice's answer (:data:`RETEST_DEFERRAL_RULE`); the
@@ -2161,8 +2168,10 @@ def _filter_carried(fm, sl, cfg, s, p_pred, state_fn, holder, res, ip1, box, spe
                 fm.set_anchor_target(keep_c["target"])
     c_r = chi(filt_r)
     use_carried = c_c is not None and (c_r is None or c_c < c_r)
+    neither = c_r is None and c_c is None
     rec = dict(chi2_reference=c_r, chi2_carried=c_c, status_reference=filt_r.get("status"),
-               status_carried=filt_c.get("status"), kept="carried" if use_carried else "reference",
+               status_carried=filt_c.get("status"),
+               kept="carried" if use_carried else ("neither" if neither else "reference"),
                n_solves_reference=filt_r.get("n_solves"), n_solves_carried=filt_c.get("n_solves"),
                rule="the carried target is used only if its filter fit is absorbed with a lower fitted chi^2 than "
                     "the filter fit on the slice's own reference boundary")
@@ -2172,6 +2181,17 @@ def _filter_carried(fm, sl, cfg, s, p_pred, state_fn, holder, res, ip1, box, spe
         box["moves"] = int(box.get("moves", 0)) + _kept_moves(filt_c)
         filt_c["anchor_retest"] = rec
         return filt_c, res_c
+    if neither:
+        # neither fit is absorbed: nothing carried changes -- the solver, probe correction, carried state and anchor
+        # target are those before the slice's fits, and the moves along the carried chain stay counted
+        fm.restore(pre["snap"])
+        fm.probe_correction = pre["pc"].copy()
+        holder.clear()
+        holder.update(pre["holder"])
+        fm.set_anchor_target(pre["target"])
+        rec["neither_rule"] = RETEST_NEITHER_RULE
+        filt_r["anchor_retest"] = rec
+        return filt_r, res
     fm.set_anchor_target(fm.reference_boundary)
     fm.restore(ref["snap"])
     fm.probe_correction = ref["pc"].copy()

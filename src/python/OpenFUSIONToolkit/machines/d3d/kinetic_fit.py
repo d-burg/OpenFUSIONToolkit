@@ -3090,6 +3090,7 @@ def fit_kinetic_series(discharge_file, times=None, *, mesh, export_mesh=None, be
         raise KineticOverrideRefused("fit_settings and series_settings are both given: with series_settings the "
                                      "first-slice fit's settings are series_settings.initial_fit; put the first-slice "
                                      "settings there and leave fit_settings out")
+    series_settings = _series_fit_settings_resolved(series_settings)
     kinetic_series.check_series_settings(series_settings)    # a settings object changed after it was built
     core_from_series = _series_core_relaxation(mopts, series_settings)
     case = discharge_file if isinstance(discharge_file, KineticCase) else None
@@ -3121,6 +3122,20 @@ SERIES_CORE_RELAXATION_RULE = (
     "without core_relaxation in model_options the series' own (FIRST_SLICE_CORE of the sawtooth mode) is added where "
     "it is not the model setting's default; a core_relaxation given that differs from it, and an option of the q "
     "floor in a series without the q floor, are refused before any solve")
+
+
+def _series_fit_settings_resolved(s):
+    '''The series settings ``s`` with the fit settings set to None after they were built resolved or refused before
+    anything is read or written: ``initial_fit`` None is the single-slice defaults (``FitSettings()``), as the series
+    resolves it, on a copy (the caller's object is not changed); ``filter_fit`` None is refused (a series has no
+    default to put in its place other than the one it was built with).'''
+    if s.filter_fit is None:
+        raise KineticOverrideRefused("series_settings.filter_fit is None (set after the settings were built): give "
+                                     "a FitSettings, or build the SeriesSettings without filter_fit for its default")
+    if s.initial_fit is None:
+        from OpenFUSIONToolkit.TokaMaker.kinetic.fit import FitSettings
+        s = dataclasses.replace(s, initial_fit=FitSettings())
+    return s
 
 
 def _series_core_relaxation(mopts, s):

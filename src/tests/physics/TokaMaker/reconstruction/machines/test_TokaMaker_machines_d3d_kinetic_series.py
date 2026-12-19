@@ -268,6 +268,34 @@ def test_series_refuses_fit_settings_with_series_settings_and_records_the_initia
     assert fs.record["settings_in"]["fit"] == st.initial_fit.as_dict()
 
 
+def test_series_settings_with_a_fit_settings_set_to_none_after_they_were_built(tmp_path, device, monkeypatch):
+    '''initial_fit set to None after the settings were built is the single-slice defaults, as the series resolves it,
+    on a copy (the caller's object keeps None): the series runs with FitSettings() and the first slice's measured
+    d|Ip|/dt.  filter_fit set to None is refused before anything is read or written (no out_dir, no reconstruction).'''
+    path = _fetch(tmp_path, device)
+    ins = kf.inputs(tmp_path)
+    cap = _fake_series(monkeypatch)
+    bad = S.SeriesSettings(zeff_series_source="impurity_density")
+    object.__setattr__(bad, "filter_fit", None)
+    for setup_only in (True, False):
+        with pytest.raises(d3d.KineticOverrideRefused, match="filter_fit is None"):
+            d3d.fit_kinetic_series(path, TIMES, out_dir=str(tmp_path / "f"), series_settings=bad,
+                                   setup_only=setup_only, **ins)
+    assert not os.path.exists(tmp_path / "f") and cap == {}
+    given = S.SeriesSettings(zeff_series_source="impurity_density")
+    object.__setattr__(given, "initial_fit", None)
+    fs = d3d.fit_kinetic_series(path, TIMES, out_dir=str(tmp_path / "i"), label="L", series_settings=given, **ins)
+    assert fs.status == "completed" and given.initial_fit is None
+    st = cap["settings"]
+    m0 = fs.slices[0]["setup"].inputs["reconstruction"].fit_settings.ramp_measure
+    assert m0 is not None and st.initial_fit == dataclasses.replace(FitSettings(), ramp_measure=m0)
+    assert cap["fit_settings"] == st.initial_fit
+    assert fs.record["settings_in"]["fit"] == st.initial_fit.as_dict()
+    fs2 = d3d.fit_kinetic_series(path, TIMES, out_dir=str(tmp_path / "j"), series_settings=given, setup_only=True,
+                                 **ins)
+    assert fs2.status == "setup_only" and given.initial_fit is None
+
+
 def test_series_slice_export_records_the_rescore_as_not_made(tmp_path, fake_export, monkeypatch):
     '''A series slice's export (fake export solver) does not make the record-only re-score on the slice's stand-in
     result (which has no fit groups or chi^2 of its own): record["export"]["rescore"] states why, with no error.'''

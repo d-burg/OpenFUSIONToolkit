@@ -38,6 +38,7 @@ import pytest
 from scipy.interpolate import CubicSpline
 from scipy.linalg import expm
 
+import test_TokaMaker_kinetic_anchor_geometry as AG
 import test_TokaMaker_kinetic_coordinates as GEO
 from OpenFUSIONToolkit.TokaMaker.kinetic import current_model as CM
 from OpenFUSIONToolkit.TokaMaker.kinetic import fit as FIT
@@ -1282,6 +1283,52 @@ def test_a_filter_fit_that_is_not_absorbed_changes_nothing_that_is_carried(monke
     fm, before, filt, res, holder, box = _filter_moving_the_target(monkeypatch, "converged", carried)
     assert filt["absorbed"] is True and res == "res_fit" and fm.state == "fit_center"
     assert np.array_equal(fm.anchor_target(), before + 0.02) and box["moves"] == 4
+
+
+
+@pytest.mark.parametrize("status", ["stalled_no_significant_descent", "converged"])
+def test_a_filter_fit_that_is_not_absorbed_puts_the_dropped_anchor_rows_back(monkeypatch, status):
+    """A filter fit with ``anchor_xpoint_points="drop"`` removes the anchor rows near the X-point for the fit
+    (``ForwardModel.set_anchor_drop``).  Not absorbed, the solver goes back to the prediction with the anchor rows it
+    had before the fit: every row at the weight of all rows (a later prediction solves on them); absorbed, the fit's
+    rows stay as the fit left them."""
+    monkeypatch.setattr(AG.FW._diag, "psi_n_at", lambda eq, pts: (AG.psi_n(pts), None))
+    ref = AG.separatrix(n=84, scale=0.99)
+    zone = np.hypot(*(ref - [AG.R0, -0.99]).T) <= 0.05
+    fm = AG.model(ref, weight=3.0)
+    fm.state, fm.n_solves, fm.probe_correction = "evolved", 0, np.zeros(1)
+    fm.snapshot = lambda: fm.state
+    fm.restore = lambda snap: setattr(fm, "state", snap)
+    before = dict(points=fm._iso["points"].copy(), weight=fm._iso["weight"])
+
+    def reconstruct(fm_, kin, src, cfg, settings, params0=None, start=None, label="", state_fn=None, **kw):
+        fm_.set_anchor_drop(zone)                    # the fit's own rows (fit._apply_anchor_drop)
+        fm_.state, fm_.probe_correction = "fit_center", np.ones(1)
+        center = (dict(res="res_fit", snap="fit_center", probe_correction=np.ones(1))
+                  if status in SE.ACCEPTED_FIT_STATUSES else None)
+        return SimpleNamespace(status=status, free=["a_corr_0"], theta=np.zeros(1), sigma=np.ones(1),
+                               params=dict(a_corr=(0.0, 0.0, 0.0)), chi2=dict(data=1.0),
+                               record=dict(center=center, specs={}, n_solves=3, wall_s=0.0))
+
+    def absorbed(fm_, sl, cfg, s, state_fn, fr, pred, holder):
+        fm_.restore(fr.record["center"]["snap"])
+        return dict(status=fr.status, absorbed=True), "res_fit"
+
+    monkeypatch.setattr(SE._fit, "reconstruct", reconstruct)
+    if status in SE.ACCEPTED_FIT_STATUSES:
+        monkeypatch.setattr(SE, "_filter_absorb", absorbed)
+    s = SE.SeriesSettings(filter=True, filter_fit=FIT.FitSettings(free=("a_corr",), anchor_move_geometry="normal",
+                                                                   anchor_xpoint_points="drop"))
+    holder = dict(end="evolved")
+    sl = SimpleNamespace(kinetics=None, sources=None, label="s1")
+    filt, res = SE._filter_carried(fm, sl, _cfg(), s, {}, None, holder, "res_pred", 1.0, dict(moves=0))
+    if status in SE.ACCEPTED_FIT_STATUSES:
+        assert filt["absorbed"] is True and np.array_equal(fm._anchor_drop, zone)
+        assert len(fm._iso["points"]) < len(before["points"]) and fm._iso["weight"] > before["weight"]
+        return
+    assert filt["absorbed"] is False and res == "res_pred" and fm.state == "evolved"
+    assert fm._anchor_drop is None and fm._iso["weight"] == before["weight"]
+    assert np.array_equal(fm._iso["points"], before["points"])
 
 
 def test_series_defaults_are_the_capped_moving_anchor_target():

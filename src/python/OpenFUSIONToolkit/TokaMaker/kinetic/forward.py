@@ -792,6 +792,10 @@ class ForwardModel:
             self._setup_generation(reference_boundary, float(ip), float(generation_coil_reg))
         else:
             self._setup_rows(reference_boundary, coil_roles)
+        # the isoflux rows were rebuilt on the new reference boundary with their own weight: rows dropped by an
+        # earlier fit (set_anchor_drop) and the weight of all rows kept for them belong to the old set
+        self._anchor_drop = None
+        self.__dict__.pop("_iso_weight_all", None)
         self.probe_correction = np.zeros(self._probe["n"])
 
     def _setup_generation(self, reference_boundary, ip, weight):
@@ -1400,6 +1404,27 @@ class ForwardModel:
                     sum_sq_weight_kept=(n_kept - 1) * w ** 2,
                     normalization="per-row weight x sqrt(n_rows_all / n_rows_kept): the sum of the squared row "
                                   "weights (the anchor's total weight) equals that of all rows")
+
+    def anchor_drop_state(self):
+        """The dropped-row state of the isoflux rows (:meth:`set_anchor_drop`): the dropped mask (None: every row),
+        the per-row weight now and the weight of all rows kept for it (None when no rows were dropped since the rows
+        were built).  Put back by :meth:`set_anchor_drop_state`."""
+        drop = getattr(self, "_anchor_drop", None)
+        wall = getattr(self, "_iso_weight_all", None)
+        return dict(drop=None if drop is None else np.array(drop, bool), weight=float(self._iso["weight"]),
+                    weight_all=None if wall is None else float(wall))
+
+    def set_anchor_drop_state(self, state):
+        """Put back a dropped-row state taken by :meth:`anchor_drop_state` (the isoflux points are made again from
+        the anchor target now, as :meth:`set_anchor_drop` makes them)."""
+        drop = state["drop"]
+        self._anchor_drop = None if drop is None else np.array(drop, bool)
+        self._iso["weight"] = float(state["weight"])
+        if state["weight_all"] is None:
+            self.__dict__.pop("_iso_weight_all", None)
+        else:
+            self._iso_weight_all = float(state["weight_all"])
+        self.set_anchor_target(self.anchor_target())
 
     def boundary_crossings(self, points, span=(0.6, 1.4), n_scan=161, n_bisect=40):
         """Where the solved boundary (psi_N = 1) crosses the ray from the solved magnetic axis through each point:

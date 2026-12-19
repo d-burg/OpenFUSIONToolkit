@@ -2183,9 +2183,12 @@ def _filter_slice(fm, sl, cfg, s, p_pred, state_fn, holder, res, ip1, speed=None
     (:func:`.fit.reconstruct`; the re-test's reference fit): when the fit comes back without its final Jacobian the
     return is ``(None, pending)``, ``pending`` holding the result, the prediction to put back and the fit's solve
     count, nothing absorbed; :func:`_filter_absorb` finishes it once completed.  The prediction keeps the anchor target
-    before the fit (``target``; None for a forward model without one), put back when the fit is not absorbed."""
+    before the fit (``target``; None for a forward model without one) and the anchor's dropped-row state
+    (``anchor_drop``, :meth:`.forward.ForwardModel.anchor_drop_state`; None for a forward model without one), both put
+    back when the fit is not absorbed."""
     pred = dict(res=res, holder=dict(holder), snap=fm.snapshot(), pc=fm.probe_correction.copy(),
-                target=fm.anchor_target() if hasattr(fm, "anchor_target") else None)
+                target=fm.anchor_target() if hasattr(fm, "anchor_target") else None,
+                anchor_drop=fm.anchor_drop_state() if hasattr(fm, "anchor_drop_state") else None)
     n0 = fm.n_solves
     fr = _fit.reconstruct(fm, sl.kinetics, sl.sources, cfg, filter_fit or s.filter_fit, params0=p_pred,
                           start=pred["snap"], label=f"{sl.label}:filter", state_fn=state_fn, **_speed_kw(speed),
@@ -2232,6 +2235,9 @@ def _filter_absorb(fm, sl, cfg, s, state_fn, fr, pred, holder):
         # not carried)
         fm.restore(pred["snap"])
         fm.probe_correction = pred["pc"].copy()
+        if pred.get("anchor_drop") is not None:
+            # the anchor's rows as before the fit (a fit with anchor_xpoint_points="drop" removed some)
+            fm.set_anchor_drop_state(pred["anchor_drop"])
         if pred.get("target") is not None:
             fm.set_anchor_target(pred["target"])
         holder.clear()
@@ -2364,7 +2370,8 @@ def steady_state_check(fm, kin, src, cfg, params, ms, label):
     solver's present state (the slice's own result).  The solver's state and probe correction are restored afterwards
     to the state found on entry.  Its solves are counted on the forward model as every solve is and stated here
     (``n_solves``); callers take their own counts before it.  The steady state is solved on the slice's reference
-    boundary as the anchor target (a target moved by a fit is put back afterwards; ``anchor_target``).  Recorded with it:
+    boundary as the anchor target with every anchor row (a target moved by a fit and rows a fit removed with
+    ``anchor_xpoint_points="drop"`` are put back afterwards; ``anchor_target``).  Recorded with it:
     the parameters evaluated (``parameters``, in full), the core record of its assembly (``core``: whether the
     check's own floor acted, its region) and ``q_0_abs`` (|q_0|; ``q_0`` is the solver's signed value, the sign of
     B_T in its frame).  A numerical failure (:data:`.fit.RECORD_ERRORS`) is recorded; other errors raise."""
@@ -2380,9 +2387,16 @@ def steady_state_check(fm, kin, src, cfg, params, ms, label):
             t_now = fm.anchor_target()
             if not np.array_equal(t_now, np.asarray(fm.reference_boundary, float)):
                 target = t_now
+        # anchor rows removed by a fit (anchor_xpoint_points="drop") are suspended: the check scores the clean
+        # reference anchor, every row at the weight of all rows; put back afterwards
+        drop = fm.anchor_drop_state() if hasattr(fm, "anchor_drop_state") else None
+        if drop is not None and drop["drop"] is None:
+            drop = None
         try:
             if target is not None:
                 fm.set_anchor_target(fm.reference_boundary)
+            if drop is not None:
+                fm.set_anchor_drop(None)
             r = _cm.consistent_solve(fm, kin, src, p, cfg, label=label)
             ss = mse_by_radius(fm, ms) if r.converged else None
             stats = (r.solve.stats if r.solve is not None else {}) or {}
@@ -2395,10 +2409,13 @@ def steady_state_check(fm, kin, src, cfg, params, ms, label):
             fm.probe_correction = pc
             if target is not None:
                 fm.set_anchor_target(target)
+            if drop is not None:
+                fm.set_anchor_drop_state(drop)
+        at = dict(used="the slice's reference boundary", moved_target_put_back=target is not None)
+        if drop is not None:
+            at["dropped_rows_put_back"] = True
         return dict(computed=True, own=own, **st, n_solves=fm.n_solves - n0, wall_s=round(time.perf_counter() - t0, 2),
-                    parameters=_cm.full_params(p),
-                    anchor_target=dict(used="the slice's reference boundary", moved_target_put_back=target is not None),
-                    note=STEADY_STATE_CHECK_NOTE)
+                    parameters=_cm.full_params(p), anchor_target=at, note=STEADY_STATE_CHECK_NOTE)
     except _fit.RECORD_ERRORS as exc:  # a record's numerical failure never ends a fit or a series; others raise
         return dict(computed=False, reason=f"{type(exc).__name__}: {exc}"[:300])
 

@@ -206,6 +206,55 @@ def test_xpoint_modes_move_hold_and_drop(synth):
         fm.move_anchor_target_normal(0.5, xpoint_points="other")
 
 
+
+def _generation_rows(fm):
+    """What ``ForwardModel.reconfigure`` needs of the solver in generation mode (no measurements)."""
+    fm.F0 = 3.0
+    fm.gs.coil_sets = {}
+    fm.gs.coil_reg_term = lambda *a, **k: (a, k)
+
+
+def test_rows_dropped_by_a_fit_do_not_survive_a_reconfigure(synth):
+    """``reconfigure`` builds the isoflux rows of a new reference boundary with their own weight: rows an earlier fit
+    dropped (``anchor_xpoint_points="drop"``) and the weight of all rows kept for them are not carried into the new
+    set, on a reference boundary of the same or of another number of points; a later fit with every row (``"move"``,
+    ``set_anchor_drop(None)``) uses the new rows' weight."""
+    ref0 = separatrix(n=84, scale=0.99)
+    zone0 = np.hypot(*(ref0 - [R0, -0.99]).T) <= 0.05
+    for ref1 in (ref0.copy(), separatrix(n=96, scale=0.99)):
+        fm = model(ref0, weight=3.0)
+        _generation_rows(fm)
+        fm.set_anchor_drop(zone0)
+        assert fm._iso["weight"] > 3.0 and len(fm._iso["points"]) < len(ref0[::4])
+        fm.reconfigure(None, ref1, ip=1.0e6, generation_coil_reg=1.0)
+        w1 = fm._iso["weight"]
+        assert w1 == 1.0 and fm._anchor_drop is None and not hasattr(fm, "_iso_weight_all")
+        fm.set_anchor_target(ref1 + 1.0e-3)                 # e.g. a carried target: every point of the new rows
+        assert len(fm._iso["points"]) == len(ref1[::4])
+        r = fm.set_anchor_drop(None)
+        assert fm._iso["weight"] == w1 and r["weight_per_row"] == w1 and len(fm._iso["points"]) == len(ref1[::4])
+
+
+def test_the_dropped_row_state_is_taken_and_put_back(synth):
+    """``anchor_drop_state`` / ``set_anchor_drop_state``: the dropped mask, the per-row weight and the weight of all
+    rows are put back exactly, with the isoflux points of the anchor target now."""
+    ref = separatrix(n=84, scale=0.99)
+    zone = np.hypot(*(ref - [R0, -0.99]).T) <= 0.05
+    fm = model(ref, weight=3.0)
+    clean = fm.anchor_drop_state()
+    assert clean == dict(drop=None, weight=3.0, weight_all=None)
+    fm.set_anchor_drop(zone)
+    dropped = fm.anchor_drop_state()
+    pts = fm._iso["points"].copy()
+    fm.set_anchor_drop(None)
+    fm.set_anchor_drop_state(dropped)
+    assert np.array_equal(fm._anchor_drop, zone) and fm._iso["weight"] == dropped["weight"] > 3.0
+    assert fm._iso_weight_all == 3.0 and np.array_equal(fm._iso["points"], pts)
+    fm.set_anchor_drop_state(clean)
+    assert fm._anchor_drop is None and fm._iso["weight"] == 3.0 and not hasattr(fm, "_iso_weight_all")
+    assert len(fm._iso["points"]) == len(ref[::4])
+
+
 def test_the_zone_follows_an_active_solved_x_point_only(synth):
     """A solved X-point counts when psi_N there is 1 (within ANCHOR_ACTIVE_XPOINT_PSIN); one far off the boundary
     flux does not."""

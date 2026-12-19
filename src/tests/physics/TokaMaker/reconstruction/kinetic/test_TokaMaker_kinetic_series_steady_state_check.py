@@ -15,6 +15,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+import test_TokaMaker_kinetic_anchor_geometry as AG
 from OpenFUSIONToolkit.TokaMaker.kinetic import current_model as CM
 from OpenFUSIONToolkit.TokaMaker.kinetic import series as SE
 from OpenFUSIONToolkit.TokaMaker.kinetic.interfaces import ConstraintGroup, MeasurementSet
@@ -185,6 +186,47 @@ def test_series_check_solves_the_unfitted_state_on_the_reference_boundary_and_pu
     rec = SE._steady_state_check(fm, sl, CM.CurrentModelSettings(r0=1.0), SE.SeriesSettings())
     assert rec["computed"] is False and "injected" in rec["reason"]
     assert np.array_equal(fm.anchor_target(), moved) and fm.state == "fit-final"
+
+
+
+def test_series_check_scores_the_clean_reference_anchor_when_a_fit_dropped_rows(monkeypatch):
+    """Rows near the X-point that a fit removed (``anchor_xpoint_points="drop"``) are suspended for the check's solve
+    (every row of the reference boundary at the weight of all rows) and put back afterwards, also after a raising
+    solve; the record says so.  A forward model with every row records nothing of it."""
+    monkeypatch.setattr(AG.FW._diag, "psi_n_at", lambda eq, pts: (AG.psi_n(pts), None))
+    ref = AG.separatrix(n=84, scale=0.99)
+    zone = np.hypot(*(ref - [AG.R0, -0.99]).T) <= 0.05
+    fm = AG.model(ref, weight=3.0)
+    fake = FakeFM()
+    fm.state, fm.n_solves, fm.probe_correction, fm.ms = fake.state, 0, fake.probe_correction, fake.ms
+    fm.snapshot = lambda: dict(state=fm.state)
+    fm.restore = lambda snap: setattr(fm, "state", snap["state"])
+    seen = []
+
+    def consistent(fm_, kin, src, params, cfg, label="", **kw):
+        seen.append(dict(drop=getattr(fm_, "_anchor_drop", None), weight=fm_._iso["weight"], points=fm_._iso["points"].copy()))
+        fm_.state = label
+        fm_.n_solves += 1
+        return CM.ConsistentResult(True, "consistent", 1, {}, {}, SimpleNamespace(stats={"q_0": 1.1}), {}, 0.0)
+
+    monkeypatch.setattr(SE._cm, "consistent_solve", consistent)
+    monkeypatch.setattr(SE, "mse_by_radius", lambda fm_, ms: dict(state=fm_.state))
+    sl = SimpleNamespace(measurements=fm.ms, kinetics=None, sources=None, label="s2")
+    rec = SE._steady_state_check(fm, sl, CM.CurrentModelSettings(r0=1.0), SE.SeriesSettings())
+    assert "dropped_rows_put_back" not in rec["anchor_target"]
+    fm.set_anchor_target(ref + 1.0e-3)
+    fm.set_anchor_drop(zone)
+    dropped = dict(weight=fm._iso["weight"], points=fm._iso["points"].copy())
+    rec = SE._steady_state_check(fm, sl, CM.CurrentModelSettings(r0=1.0), SE.SeriesSettings())
+    assert seen[-1]["drop"] is None and seen[-1]["weight"] == 3.0
+    assert np.array_equal(seen[-1]["points"], ref[::4]) and seen[0]["weight"] == 3.0
+    assert rec["anchor_target"]["dropped_rows_put_back"] is True and rec["anchor_target"]["moved_target_put_back"]
+    assert np.array_equal(fm._anchor_drop, zone) and fm._iso["weight"] == dropped["weight"]
+    assert np.array_equal(fm._iso["points"], dropped["points"]) and fm.state == "fit-final"
+    monkeypatch.setattr(SE._cm, "consistent_solve", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("injected")))
+    rec = SE._steady_state_check(fm, sl, CM.CurrentModelSettings(r0=1.0), SE.SeriesSettings())
+    assert rec["computed"] is False and np.array_equal(fm._anchor_drop, zone)
+    assert fm._iso["weight"] == dropped["weight"] and np.array_equal(fm._iso["points"], dropped["points"])
 
 
 def test_series_check_takes_the_unfitted_parameters_on_every_slice(monkeypatch):

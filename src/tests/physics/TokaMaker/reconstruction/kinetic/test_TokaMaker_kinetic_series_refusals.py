@@ -124,6 +124,26 @@ def test_series_refuses_a_multiplier_freed_after_the_settings_were_built(monkeyp
     assert fm.n_solves == 0
 
 
+@pytest.mark.parametrize("filt", [True, False])
+def test_series_refuses_a_filter_fit_of_none(monkeypatch, filt):
+    """filter_fit None is refused cleanly (ValueError, not an AttributeError), when the settings are built and when a
+    series starts with it set after they were built, before any solve, with the filter on or off (as the d3d series
+    front end refuses it); initial_fit None is resolved to the single-slice defaults."""
+    with pytest.raises(ValueError, match="filter_fit is None"):
+        SE.SeriesSettings(filter=filt, filter_fit=None)
+    fm, slices = _series_inputs(monkeypatch)
+    s = SE.SeriesSettings(filter=filt)
+    object.__setattr__(s, "filter_fit", None)
+    with pytest.raises(ValueError, match="filter_fit is None"):
+        SE.check_series_settings(s)
+    with pytest.raises(ValueError, match="filter_fit is None"):
+        SE.run_series(fm, slices, SD._cfg(), settings=s)
+    assert fm.n_solves == 0
+    s = SE.SeriesSettings(filter=filt)
+    object.__setattr__(s, "initial_fit", None)
+    SE.check_series_settings(s)
+
+
 def test_single_slice_fit_settings_still_take_the_multipliers():
     """The refusal is the series': the single-slice fit settings take every multiplier free."""
     fs = FIT.FitSettings(free=("a_corr", "s_press") + MULTIPLIERS)

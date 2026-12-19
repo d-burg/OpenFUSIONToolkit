@@ -483,6 +483,12 @@ def check_series_settings(s):
             raise ValueError("filter_times select the slices of the filter: they need filter=True")
         if not tuple(float(t) for t in s.filter_times):
             raise ValueError("filter_times is empty (give None to fit at every slice)")
+    if s.filter_fit is None:
+        # as the d3d series front end: initial_fit None is the single-slice defaults, filter_fit None has no default
+        # to put in its place other than the one the settings are built with (read with filter=False too: the prior
+        # sigmas of the standing corrections)
+        raise ValueError("filter_fit is None: give a FitSettings, or build the SeriesSettings without filter_fit for "
+                         "its default")
     initial_fit = _fit.FitSettings() if s.initial_fit is None else s.initial_fit
     for name, fs in (("initial_fit", initial_fit), ("filter_fit", s.filter_fit)):
         if fs.core_start != "cold" and not (name == "initial_fit" and fs.core_start == "staged_on_failure"):

@@ -37,8 +37,9 @@ Checked, against the slice with Ip > 0 and B_T > 0:
     CURRENT > 0, SIMAG > SIBRY and QPSI of sign(B_T).
 
 The same slice repeated at three times (:data:`SERIES_TIMES`, same measured values) is also run as a time series
-(``run(..., mode='series')``, series defaults: first-slice fit, a filter fit at every later slice, the steady-state
-check at every slice) with each of the four sign combinations, measurements present at every slice.  Checked: (d) every
+(``run(..., mode='series')``, series defaults: first-slice fit with the slice test's free set less ``s_bs``, which a
+series refuses, a filter fit at every later slice, the steady-state check at every slice) with each of the four sign
+combinations, measurements present at every slice.  Checked: (d) every
 series completes, every slice is scored and its steady-state check scored the MSE chords; (e) per slice the status,
 passes, solves, chi^2, |q| on axis, carried state, first-slice and filter fits, the axis-q records of the fits and the
 slice (|q0|) and steady-state check are the same, bit for bit, as with Ip > 0 and B_T > 0 (the steady-state check's q_0 as |q_0|); (f) the measured and fitted Ip and the
@@ -66,6 +67,9 @@ _VSC = {"F9A": 1.0, "F9B": -1.0}
 _TRUTH = dict(s_bs=1.0, s_press=1.06)
 _P0 = dict(s_bs=1.15, s_press=1.0)
 _FREE = ("s_bs", "s_press")
+#: The first-slice fit's free set of the series: the slice test's without s_bs, which a series refuses as a free
+#: parameter (series.SERIES_REFUSED_MULTIPLIERS).
+_SERIES_FREE = ("s_press",)
 SIGNS = ((1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0))
 #: Times [s] of the short series (the same slice repeated; the first one is the slice of the slice test).
 SERIES_TIMES = (1.0, 1.02, 1.04)
@@ -240,7 +244,8 @@ def _drop_wall(o):
 def series_child(out, sip, sbt):
     """The series of :data:`SERIES_TIMES`: the slice of :func:`_mirror_slice` repeated at each time (same measured
     values), run through ``kinetic_reconstruction.run(..., mode='series')`` with the series defaults (first-slice fit
-    with the free set of the slice test, a filter fit at every later slice, the steady-state check at every slice)."""
+    with the free set of the slice test less s_bs, which a series refuses, a filter fit at every later slice, the
+    steady-state check at every slice)."""
     import dataclasses
     from OpenFUSIONToolkit.TokaMaker.kinetic import fit as FIT
     from OpenFUSIONToolkit.TokaMaker.reconstruction import kinetic_reconstruction, kinetic_slice_data
@@ -248,7 +253,7 @@ def series_child(out, sip, sbt):
     if inp is not None:
         recon = kinetic_reconstruction(inp["env"], inp["mesh"],
                                        machine={"name": "DIII-D-like test case", "vsc": dict(_VSC), "r0": B.R0},
-                                       fit_settings=FIT.FitSettings(free=_FREE))
+                                       fit_settings=FIT.FitSettings(free=_SERIES_FREE))
         data = [kinetic_slice_data(dataclasses.replace(inp["ms"], time=t), inp["kin"], inp["src"], inp["bnd"], inp["F0"],
                                    start=inp["psi0"], coil_roles=inp["roles"], initial_profiles=inp["init"])
                 for t in SERIES_TIMES]

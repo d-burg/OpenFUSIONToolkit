@@ -296,6 +296,34 @@ def test_series_settings_with_a_fit_settings_set_to_none_after_they_were_built(t
     assert fs2.status == "setup_only" and given.initial_fit is None
 
 
+def test_series_refuses_the_free_multipliers_before_anything_is_written(tmp_path, device, monkeypatch):
+    '''A free s_cd, s_pfast, s_temp or s_bs is refused by the series' own settings check, through every route of the
+    front end (fit_settings without series_settings; series_settings with it in initial_fit or filter_fit, also set
+    after the settings were built), setup_only included, before anything is read or written (no out_dir, no
+    reconstruction).  The single-slice front end takes the same fit settings.'''
+    path = _fetch(tmp_path, device)
+    ins = kf.inputs(tmp_path)
+    cap = _fake_series(monkeypatch)
+    msg = "free names {}: refused, .*available in single-slice fits"
+    for k, name in enumerate(S.SERIES_REFUSED_MULTIPLIERS):
+        fs = FitSettings(free=("a_corr", "s_press", name))
+        for setup_only in (True, False):
+            out = tmp_path / f"m{k}{int(setup_only)}"
+            with pytest.raises(ValueError, match="initial_fit." + msg.format(name)):
+                d3d.fit_kinetic_series(path, TIMES, out_dir=str(out), fit_settings=fs, setup_only=setup_only, **ins)
+            for which in ("initial_fit", "filter_fit"):
+                late = S.SeriesSettings(zeff_series_source="impurity_density")
+                object.__setattr__(late, which, fs)
+                with pytest.raises(ValueError, match=which + "." + msg.format(name)):
+                    d3d.fit_kinetic_series(path, TIMES, out_dir=str(out), series_settings=late,
+                                           setup_only=setup_only, **ins)
+            assert not os.path.exists(out)
+    assert cap == {}
+    one = d3d.fit_kinetic_slice(path, TIMES[0], setup_only=True, fit_settings=FitSettings(
+        free=("a_corr", "s_press") + S.SERIES_REFUSED_MULTIPLIERS), **ins)
+    assert one.status == "setup_only"
+
+
 def test_series_slice_export_records_the_rescore_as_not_made(tmp_path, fake_export, monkeypatch):
     '''A series slice's export (fake export solver) does not make the record-only re-score on the slice's stand-in
     result (which has no fit groups or chi^2 of its own): record["export"]["rescore"] states why, with no error.'''

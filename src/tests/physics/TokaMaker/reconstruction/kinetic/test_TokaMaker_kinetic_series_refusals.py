@@ -89,6 +89,47 @@ def test_series_refuses_a_core_in_a_free_set(which):
         SE.SeriesSettings(**{which: fs})
 
 
+MULTIPLIERS = ("s_cd", "s_pfast", "s_temp", "s_bs")
+
+
+@pytest.mark.parametrize("name", MULTIPLIERS)
+@pytest.mark.parametrize("which", ["initial_fit", "filter_fit"])
+def test_series_refuses_a_free_multiplier(which, name):
+    """A series refuses each of s_cd, s_pfast, s_temp and s_bs as a free parameter of either fit, with one message
+    that names it and says it is available in single-slice fits."""
+    assert SE.SERIES_REFUSED_MULTIPLIERS == MULTIPLIERS
+    with pytest.raises(ValueError, match=f"{which}.free names {name}: refused, .*available in single-slice fits"):
+        SE.SeriesSettings(**{which: _fit_with(name)})
+
+
+def test_series_refusal_of_the_multipliers_names_every_one_in_one_message():
+    fs = FIT.FitSettings(free=("a_corr", "s_press", "s_bs", "s_cd"))
+    with pytest.raises(ValueError) as exc:
+        SE.SeriesSettings(initial_fit=fs, filter_fit=FIT.FitSettings(free=("a_corr", "s_pfast", "s_temp")))
+    msg = str(exc.value)
+    for part in ("initial_fit.free names s_cd", "initial_fit.free names s_bs", "filter_fit.free names s_pfast",
+                 "filter_fit.free names s_temp", "available in single-slice fits"):
+        assert part in msg, part
+    assert msg.count(": refused,") == 1
+
+
+@pytest.mark.parametrize("which", ["initial_fit", "filter_fit"])
+def test_series_refuses_a_multiplier_freed_after_the_settings_were_built(monkeypatch, which):
+    """run_series refuses a multiplier freed on the settings object after it was built, before any solve."""
+    fm, slices = _series_inputs(monkeypatch)
+    s = SE.SeriesSettings()
+    object.__setattr__(s, which, dataclasses.replace(getattr(s, which), free=("a_corr", "s_press", "s_pfast")))
+    with pytest.raises(ValueError, match=f"{which}.free names s_pfast: refused"):
+        SE.run_series(fm, slices, SD._cfg(), settings=s)
+    assert fm.n_solves == 0
+
+
+def test_single_slice_fit_settings_still_take_the_multipliers():
+    """The refusal is the series': the single-slice fit settings take every multiplier free."""
+    fs = FIT.FitSettings(free=("a_corr", "s_press") + MULTIPLIERS)
+    assert set(MULTIPLIERS) <= set(fs.free)
+
+
 @pytest.mark.parametrize("which", ["initial_fit", "filter_fit"])
 def test_series_takes_the_core_conductivity_correction_in_a_free_set(which):
     s = SE.SeriesSettings(**{which: _fit_with("a_eta")})

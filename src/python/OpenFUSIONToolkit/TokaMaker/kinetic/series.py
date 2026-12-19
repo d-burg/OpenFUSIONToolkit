@@ -190,7 +190,8 @@ A trial's departure from the prediction -- its parameters and the change of the 
 acts on the state exactly as in a single-slice fit (the same columns, the model part re-relaxed to the trial's
 geometry), not through an advance over the interval and not by a uniform rescale; the evolution over the interval
 enters through the prediction only.  The amplitudes, the plasma-current target ``ip_rel`` and the multipliers
-``s_bs`` / ``s_cd`` act through the sources, ``s_press`` on the pressure and through the geometry (the kinetic
+``s_bs`` / ``s_cd`` act through the sources (the multipliers at their held values: a series refuses ``s_cd``,
+``s_pfast``, ``s_temp`` and ``s_bs`` as free parameters, :data:`SERIES_MULTIPLIER_REFUSAL`), ``s_press`` on the pressure and through the geometry (the kinetic
 sources do not follow it, as in a single-slice fit).  On identical data the refit has the first fit's stationary
 point.  Each trial costs the single-slice state on its geometry (the floored steady state and two plain steady
 states under the q floor, one steady state otherwise) and no advance over the interval; the prediction's
@@ -317,6 +318,13 @@ CRASH_TIMES_REFUSAL = ("measured sawtooth crash times (sawtooth='crash_times', c
 #: conductivity correction a_eta (:data:`CORE_CONDUCTIVITY_SERIES_RULE`) and the q floor's options
 #: (:data:`CORRECTED_FLOOR_SERIES_RULE`) are carried.
 SERIES_NOT_CARRIED = "series mode does not carry it yet"
+#: The source and profile multipliers a series refuses as free parameters (of the first-slice fit and of the filter
+#: fits): a slice's data do not constrain them (their posterior is their prior), so a series would carry nothing
+#: from fitting them; they stay opt-in parameters of a single-slice fit.
+SERIES_REFUSED_MULTIPLIERS = ("s_cd", "s_pfast", "s_temp", "s_bs")
+SERIES_MULTIPLIER_REFUSAL = ("a time series refuses the multipliers s_cd, s_pfast, s_temp and s_bs as free "
+                             "parameters (a slice's data do not constrain them; their fitted value is their prior); "
+                             "they are available in single-slice fits")
 #: The q floor's options of :class:`.current_model.CurrentModelSettings` with their defaults (the default floor).
 FLOOR_OPTION_DEFAULTS = (("floor_state", "model"), ("floor_fraction", 1.0), ("floor_fraction_mixing", "complete"),
                          ("floor_mixing", "none"), ("floor_edge", "sharp"))
@@ -483,6 +491,10 @@ def check_series_settings(s):
         bad = _cm.supplied_state_parameters_refused(fs.free)
         if bad:
             raise NotImplementedError(f"{name}.free names " + ", ".join(bad) + ", refused: " + SERIES_NOT_CARRIED)
+    mult = [f"{name}.free names {n}" for name, fs in (("initial_fit", initial_fit), ("filter_fit", s.filter_fit))
+            for n in SERIES_REFUSED_MULTIPLIERS if n in tuple(fs.free)]
+    if mult:
+        raise ValueError("; ".join(mult) + ": refused, " + SERIES_MULTIPLIER_REFUSAL)
     if initial_fit.core_start == "staged_on_failure" and s.initial_fit_nonconverged != "refuse":
         raise ValueError("initial_fit.core_start='staged_on_failure' (the first-slice retry) refuses the series when "
                          "the rerun is not converged either: it cannot be combined with initial_fit_nonconverged="

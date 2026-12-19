@@ -1546,6 +1546,32 @@ def test_kfile_generation_records_appended_terminator(tmp_path, device):
     assert not os.path.exists(path + ".transfer")
 
 
+def test_failed_kfile_generation_writes_no_terminator_record(tmp_path, device, monkeypatch):
+    '''A generation from a stored snap namelist without a terminator that then gives no k-file (EFIT rejects a line)
+    writes no snap_terminator_appended record: the discharge file after the failure is bitwise the file after the
+    same failure from a terminated namelist (the generation's own failure record only; clock fixed), the request
+    record has no such key, and the generate step's output is removed.'''
+    import shutil
+    key = d3d.kinetic_fit.SNAP_TERMINATOR_KEY
+    path = fetch(tmp_path, device, name="base.h5")[0]
+    monkeypatch.setattr(d3d.kinetic_fit.sf, "_now", lambda: "2000-01-01T00:00:00Z")
+    bad_line = "  ok_30rt = 1\n  iout=4"
+    snaps = {"u": SNAP_UNTERMINATED.replace("  iout=4", bad_line), "t": SNAP.replace("  iout=4", bad_line)}
+    sha = {}
+    for k, snap in snaps.items():
+        p = str(tmp_path / f"{k}.h5")
+        shutil.copy(path, p)
+        host = kinetic_host(snap=snap, rejected="ok_30rt")
+        with pytest.raises(d3d.KfileGenerationError, match="Invalid line in namelist"):
+            d3d.fetch_mse_er_kfiles(5, p, sfile.conn(tmp_path), times=[T], efit_tree=TREE, execute=host)
+        req = d3d.read_shot_file(p)["meta"]["requests"]
+        assert all(key not in r["request"] for r in req.values())
+        assert req[sorted(req)[-1]]["request"]["outcome"] == "k-file generation failed"
+        sha[k] = d3d.kinetic_fit._sha256(p)
+        assert not os.path.exists(p + ".transfer")              # the generate step's output removed
+    assert sha["u"] == sha["t"]
+
+
 # ------------------------------------------------------------------------------------------------ switch-on k-files only
 def _kfile_store(path, item):
     return {k: (v["sha256"], v["time_s"], v["expression"]) for k, v in

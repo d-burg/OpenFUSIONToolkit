@@ -1059,10 +1059,13 @@ def _generate_kfiles(discharge, path, connection, kw, report, item, usecer, gen_
     try:
         try:
             os.makedirs(local_dir, exist_ok=True)
+            generated = False
             try:
                 run_fetch(plans["generate"], execute)
+                generated = True
             finally:
-                _record_snap_terminator(path, discharge, req, gen, plans["generate_output"])
+                # the repair is recorded only for a generation that gave its k-files (a failed one records nothing)
+                _record_snap_terminator(path, discharge, req, gen, plans["generate_output"], record=generated)
         except FetchError as e:
             if e.returncode in (None, 255) or e.step != "generate":
                 raise
@@ -1102,10 +1105,15 @@ def _generate_kfiles(discharge, path, connection, kw, report, item, usecer, gen_
         posixpath.basename(p) for p in stored.values()), "in_file": len(_held_kfiles(path, discharge, tree, item))}
 
 
-def _record_snap_terminator(path, discharge, req, gen, out):
+def _record_snap_terminator(path, discharge, req, gen, out, record=True):
     '''Read (and remove) the standard output of a generate step; when its snap step appended the missing terminator
-    of the stored snap namelist, say so under :data:`SNAP_TERMINATOR_KEY` in the generation's report ``gen`` and in
-    its request record ``req``.'''
+    of the stored snap namelist and ``record`` (the generation gave its k-files), say so under
+    :data:`SNAP_TERMINATOR_KEY` in the generation's report ``gen`` and in its request record ``req``.  With
+    ``record`` False the output is only removed: nothing is written to the discharge file.'''
+    if not record:
+        if os.path.isfile(out):
+            os.remove(out)
+        return
     try:
         with open(out, errors="replace") as fh:
             text = fh.read()

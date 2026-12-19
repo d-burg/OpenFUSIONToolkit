@@ -269,3 +269,18 @@ def test_staged_on_failure_records_the_direct_fits_own_result(monkeypatch, max_i
     else:
         staged, _, _ = _fit_on(monkeypatch, "staged", **kw)
         _same_fit(on, staged)
+    # deep copies: no part of the direct fit's record is the returned fit's own object (without a rerun the returned
+    # fit is the direct fit), so a later change of the result leaves the record as it was
+    seen = repr(d)
+    for k in ("params", "chi2"):
+        for v in d[k].values():
+            if isinstance(v, (dict, list)):
+                assert all(v is not w for w in getattr(on, k).values())
+    if d["q_axis_uncertainty"] is not None:
+        assert d["q_axis_uncertainty"] is not on.record.get("q_axis_uncertainty")
+    for v in on.chi2.values():
+        if isinstance(v, dict):
+            v["changed"] = True
+        elif isinstance(v, list):
+            v.append("changed")
+    assert repr(d) == seen

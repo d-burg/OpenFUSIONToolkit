@@ -315,7 +315,14 @@ def _mse_kfile_mse_er(run, t, src, time_tol_s, er_corrected):
     if "TGAMMAUNCOR" not in nl:
         raise MseErKfileRefused(f"k-file {name}: no TGAMMAUNCOR, so whether EFIT applied its E_r correction cannot be "
                          "checked; refused")
-    tab = _mse_table(nl, True, None, False, "efit_sgamma")
+    from .tables import MsePartialErCorrection
+    try:
+        tab = _mse_table(nl, True, None, False, "efit_sgamma")
+    except MsePartialErCorrection as e:
+        raise MseErKfileRefused(f"k-file {name}: EFIT's E_r correction applied on only some chords (TGAMMA differs "
+                                f"from TGAMMAUNCOR on {e.n_diff} of {e.n_active} active chords, equals it on "
+                                f"{e.n_active - e.n_diff}); this route takes EFIT's correction only when it is "
+                                "applied on every active chord; refused") from None
     n_act, n_diff = tab.meta["n_active"], tab.meta["n_tgamma_differs_from_uncorrected"]
     if n_act == 0:
         raise MseErKfileRefused(f"k-file {name}: no active MSE chord; refused")

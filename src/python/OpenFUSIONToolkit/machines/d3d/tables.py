@@ -27,6 +27,16 @@ TWO_PI = 2.0 * np.pi
 EFIT_DEFAULTS = {"ERRSIL": 0.03, "SICONT": 2.0e-7 * 0.003 / 0.6, "ERSIL8": 1.0e-3, "NSLREF": 1}
 
 
+class MsePartialErCorrection(ValueError):
+    '''The k-file's MSE angle differs from the uncorrected one on some active chords but not all (``n_diff`` of
+    ``n_active``): an E_r correction on only some chords, refused by the MSE table reader.'''
+
+    def __init__(self, n_diff, n_active):
+        self.n_diff, self.n_active = int(n_diff), int(n_active)
+        super().__init__(f"MSE in the k-file: TGAMMA differs from TGAMMAUNCOR on {self.n_diff} of {self.n_active} "
+                         "active chords (an E_r correction on only some chords): refused")
+
+
 # =====================================================================================================
 # k-file -> channel tables
 # =====================================================================================================
@@ -533,8 +543,7 @@ def _mse_table(nl, er_corrected, stored, use_stored, model_id):
     n_act = int(valid.sum())
     n_diff = None if unc is None else int(np.count_nonzero(tg[valid] != unc[valid]))
     if n_diff is not None and 0 < n_diff < n_act:
-        raise ValueError(f"MSE in the k-file: TGAMMA differs from TGAMMAUNCOR on {n_diff} of {n_act} active chords "
-                         "(an E_r correction on only some chords): refused")
+        raise MsePartialErCorrection(n_diff, n_act)
     if n_diff is not None and n_diff > 0 and not er_corrected:
         raise ValueError("MSE in the k-file: TGAMMA differs from TGAMMAUNCOR on the active chords but "
                          "er_corrected=False was stated: refused")

@@ -1754,6 +1754,35 @@ def test_kfile_er_route_refused_without_its_kfile(tmp_path, device, fake_fit, mo
     assert d3d.fit_kinetic_slice(path, T, setup_only=True, mse_er_source="ida_lite", **ins).status == "setup_only"
 
 
+def test_kfile_er_route_refuses_a_kfile_corrected_on_only_some_chords(tmp_path, device, fake_fit, monkeypatch):
+    '''A switch-on k-file whose corrected angle differs from the uncorrected one on some active chords but not all is
+    refused on the k-file E_r route like a missing or uncorrected one: KineticInputMissing before any solve, with the
+    counts in the message, and recorded (status "refused_inputs") with on_refusal="record".'''
+    path = fetch(tmp_path, device)[0]
+    ins = inputs(tmp_path)
+
+    def no_solve(self, *a, **k):
+        raise AssertionError("a solve was reached")
+    monkeypatch.setattr(_FakeRecon, "run", no_solve)
+    part = tmp_path / "part" / N2510
+    part.parent.mkdir()
+    part.write_text(efit_er_kfile_text(base._in1(ITIME=[2510.0], ISHOT=[5.0]),
+                                       tgamma=[TGAMMA_ER[0]] + TGAMMA_RAW[1:]))
+    d3d.add_kfile(path, 5, str(part), source=TREE, item="kfiles_mse_er")
+    with pytest.raises(d3d.KineticInputMissing) as ex:
+        d3d.fit_kinetic_slice(path, T, mse_er_source="efit_kfile", **ins)
+    m = str(ex.value)
+    assert ("EFIT's E_r correction applied on only some chords (TGAMMA differs from TGAMMAUNCOR on 1 of 2 active "
+            "chords, equals it on 1); this route takes EFIT's correction only when it is applied on every active "
+            "chord; refused") in m
+    assert m.startswith("mse_er_source='efit_kfile' takes") and m.endswith("nothing is used in its place")
+    out = tmp_path / "r"
+    fit = d3d.fit_kinetic_slice(path, T, mse_er_source="efit_kfile", on_refusal="record", out_dir=str(out), **ins)
+    assert fit.status == "refused_inputs" and fit.result is None and fit.gfile is None
+    assert fit.record["refusal"] == {"class": "KineticInputMissing", "message": m, "stage": "measurements"}
+    assert sorted(os.listdir(out)) == ["record.json"]
+
+
 def test_mse_er_source_record(tmp_path, device, fake_fit):
     '''record["mse_er_source"] states the E_r source, where the E_r came from, the route's MSE angles, chords and
     sigma (the sigma differs between the routes: 1 / FWTGAM of the stored arrays, or the k-file's SGAMMA / FWTGAM,

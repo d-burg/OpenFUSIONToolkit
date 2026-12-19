@@ -494,6 +494,41 @@ def test_snap_namelist_edit_finds_the_terminator_of_the_group(tmp_path):
         assert isinstance(e, SystemExit) and why in str(e)
 
 
+def test_snap_namelist_edit_removes_each_switch_token_only(tmp_path):
+    '''Inside the &efitin group each switch assignment is removed as its own 'key = value' token (with the comma
+    after it), wherever it sits on its line: other assignments, comments and the terminator on the same line are
+    kept, a switch after another assignment is removed (no duplicate switch), a line left blank is removed; a switch
+    inside a quoted string or a comment, or a longer name, is not a switch.  The login host's snap step and the local
+    twin give the same text; an unterminated group is still repaired and said so.'''
+    S = SNAP[:-len("/\n")]
+    K = _SNAP_KEPT
+    cases = [  # (stored text, edited text)
+        (S.replace("keecur=0", "iout = 4, write_kfile = .false.") + "/\n",
+         K.replace("keecur=0", "iout = 4, ") + _SNAP_ADD + "/\n"),
+        (S.replace("keecur=0", "mse_usecer = 0, keecur=0") + "/\n", K.replace("keecur=0", " keecur=0") + _SNAP_ADD + "/\n"),
+        (S.replace("iout=4\n ", "iout=4\n  write_kfile = .false. ") + "/\n", K[:-1] + _SNAP_ADD + "/\n"),
+        (S.replace("keecur=0", "keecur=0\n  write_kfile = .false.  ! a note") + "/\n",
+         K.replace("keecur=0", "keecur=0\n    ! a note") + _SNAP_ADD + "/\n"),
+        (S.replace("keecur=0", "title='write_kfile = .false.'") + "/\n",
+         K.replace("keecur=0", "title='write_kfile = .false.'") + _SNAP_ADD + "/\n"),
+        (S.replace("keecur=0", "keecur=0 ! write_kfile = .false.") + "/\n",
+         K.replace("keecur=0", "keecur=0 ! write_kfile = .false.") + _SNAP_ADD + "/\n"),
+        (S.replace("keecur=0", "keecur=0\n  WRITE_KFILE=F,Mse_UseCer=1,mse_certree = 2") + "/\n",
+         K + _SNAP_ADD + "/\n"),
+        (S.replace("keecur=0", "xwrite_kfile = 1, write_kfile_x = 2") + "/\n",
+         K.replace("keecur=0", "xwrite_kfile = 1, write_kfile_x = 2") + _SNAP_ADD + "/\n"),
+    ]
+    for text, want in cases:
+        out = d3d.edit_snap_namelist(text)
+        assert out == want, text
+        assert _remote_snap(tmp_path, text) == (out, "SNAP_DONE\n")
+    # unterminated, the last line setting a switch after another assignment: repaired, the assignment kept
+    text = SNAP_UNTERMINATED.replace("  iout=4", "  iout=4, mse_certree=2")
+    out = d3d.edit_snap_namelist(text)
+    assert out.endswith("  ecurbd=0.0\n  iout=4, \n" + _SNAP_ADD + "/\n")
+    assert _remote_snap(tmp_path, text) == (out, "SNAP_TERMINATOR_APPENDED\nSNAP_DONE\n")
+
+
 def test_kfile_generated_on_the_login_host(tmp_path, device):
     '''Without kfiles=, the k-file of each slice time is generated: the fetch's own pull and copy back, then ONE
     generate command (snap namelist of the fit's own EFIT run, edited, EFIT input mode 5 per time with

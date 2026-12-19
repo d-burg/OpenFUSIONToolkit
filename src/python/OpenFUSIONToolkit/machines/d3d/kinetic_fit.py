@@ -183,9 +183,12 @@ _SNAP_TERMINATOR_MARK = "SNAP_TERMINATOR_APPENDED"
 # the MSE E_r switches set, inserted before the terminator of the &efitin GROUP: the first '/' after '&efitin' that is
 # outside a quoted string ('...' or "...", a doubled quote inside one) and outside a '!' comment, or an old-style
 # '&end' / '$end' (any case) found the same way, whichever comes first.  Text before the group and after its
-# terminator (another group, comments) is left as stored; the lines that set a switch are removed inside the group
-# only.  Refused (SystemExit, never a silent placement): no &efitin group; another group ('&name' or '$name') starting
-# before the group's terminator; a quoted string of the group not closed.  A stored group with no terminator at all
+# terminator (another group, comments) is left as stored.  Inside the group only, each assignment of a switch is
+# removed as its own 'key = value' token (with the comma that follows it), wherever it sits on its line and outside
+# quoted strings and '!' comments; the other assignments, comments and the terminator on that line are kept, and a
+# line left blank by the removal is removed with its end of line.  Refused (SystemExit, never a silent placement): no
+# &efitin group; another group ('&name' or '$name') starting before the group's terminator; a quoted string of the
+# group not closed; a switch still set in the group after the removal.  A stored group with no terminator at all
 # first gets '/' appended on its own line; the snap step then prints SNAP_TERMINATOR_APPENDED, which the generation's
 # record keeps.
 _SNAP_EDIT = r'''
@@ -224,13 +227,68 @@ def snap_unterminated(s):
     return "&efitin" in s.lower() and snap_terminator(s)[1] is None
 
 
+SNAP_SWITCH = re.compile(r"(?i)(mse_usecer|mse_certree|mse_use_cer330|mse_use_cer210|write_kfile)[ \t]*=[ \t]*"
+                         r"[^\s,/!]*([ \t]*,)?")
+
+
+def snap_switches(body):
+    """[(start, end)] of the switch assignments of a group's text: 'key = value' tokens (with the comma after one)
+    starting after a blank, a comma or the text's start, outside quoted strings and '!' comments"""
+    out, i, n, q = [], 0, len(body), None
+    while i < n:
+        c = body[i]
+        if q is not None:
+            if c == q and i + 1 < n and body[i + 1] == q:
+                i += 2
+                continue
+            if c == q:
+                q = None
+        elif c == "'" or c == '"':
+            q = c
+        elif c == "!":
+            j = body.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        elif i == 0 or body[i - 1] in " \t\r\n,":
+            m = SNAP_SWITCH.match(body, i)
+            if m:
+                out.append((i, m.end()))
+                i = m.end()
+                continue
+        i += 1
+    return out
+
+
+def drop_switches(body):
+    """The group's text with its switch assignments removed; a line left blank by that is removed"""
+    spans, res, pos = snap_switches(body), [], 0
+    for line in body.splitlines(True):
+        a0, b0 = pos, pos + len(line)
+        pos = b0
+        mine = [(a, b) for a, b in spans if a0 <= a < b0]
+        if not mine:
+            res.append(line)
+            continue
+        kept, k = [], a0
+        for a, b in mine:
+            kept.append(body[k:a])
+            k = b
+        kept.append(body[k:b0])
+        new = "".join(kept)
+        if new.strip():
+            res.append(new)
+    body = "".join(res)
+    if snap_switches(body):
+        raise SystemExit("snap namelist: a switch is still set in the &efitin group after the edit")
+    return body
+
+
 def edit_snap(s, usecer, certree):
     g, t = snap_terminator(s)
     if t is None:
         s = s + ("" if s.endswith("\n") else "\n") + "/\n"
         g, t = snap_terminator(s)
-    body = re.sub(r"(?im)^\s*(mse_usecer|mse_certree|mse_use_cer330|mse_use_cer210|write_kfile)\s*=.*\n", "",
-                  s[g:t])
+    body = drop_switches(s[g:t])
     s, t = s[:g] + body + s[t:], g + len(body)
     add = (" write_kfile = .true.\n mse_usecer = %d\n mse_certree = %d\n mse_use_cer330 = 0\n"
            " mse_use_cer210 = 0\n" % (usecer, certree))
@@ -257,12 +315,14 @@ print("SNAP_DONE")
 
 
 def edit_snap_namelist(text, mse_usecer=MSE_USECER_DEFAULT, mse_certree=MSE_CERTREE_DEFAULT):
-    '''The snap namelist ``text`` of an EFIT run as the k-file generation writes it: every line that sets one of
-    :data:`SNAP_SWITCHES` removed, then ``write_kfile = .true.``, ``mse_usecer``, ``mse_certree``,
+    '''The snap namelist ``text`` of an EFIT run as the k-file generation writes it: every assignment of one of
+    :data:`SNAP_SWITCHES` in the ``&efitin`` group removed as its own ``key = value`` token (the other assignments,
+    comments and the terminator on its line kept; a line left blank removed), then ``write_kfile = .true.``,
+    ``mse_usecer``, ``mse_certree``,
     ``mse_use_cer330 = 0`` and ``mse_use_cer210 = 0`` inserted before the closing ``/`` (the same code runs on the
     login host) -- the terminator of the ``&efitin`` group itself: the first ``/`` after ``&efitin`` outside quoted
     strings and ``!`` comments, or an old-style ``&end`` / ``$end`` (any case) found the same way; text before the
-    group and after its terminator is left as stored, and the switch lines are removed inside the group only.  A
+    group and after its terminator is left as stored, and the switches are removed inside the group only.  A
     group with no terminator at all first gets ``/`` appended on its own line after the last line (nothing else
     changes; the generation records it, :data:`SNAP_TERMINATOR_KEY`).  Refused (``SystemExit``) without an
     ``&efitin`` group, with another group starting before the group's terminator, with a quoted string of the group
